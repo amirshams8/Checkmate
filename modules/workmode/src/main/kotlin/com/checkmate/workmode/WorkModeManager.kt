@@ -429,7 +429,9 @@ object WorkModeManager {
         val saved = CheckmatePrefs.getString("blocked_apps", "") ?: ""
         val base = saved.split(",").filter { it.isNotBlank() }.toSet()
         // Hardcoded additions only apply once the free period is over (usual window).
-        return if (WorkModeSchedule.isAfterFreePeriod()) base + AFTER_FREE_PERIOD_BLOCKED_APPS else base
+        val scheduled = if (WorkModeSchedule.isAfterFreePeriod()) base + AFTER_FREE_PERIOD_BLOCKED_APPS else base
+        // M51 night curfew (23:00-06:00, trusted clock): Play Store, Claude and browsers, app block only.
+        return if (NightCurfew.isWithinCurfew()) scheduled + NightCurfew.BLOCKED_APPS else scheduled
     }
 
     /**
