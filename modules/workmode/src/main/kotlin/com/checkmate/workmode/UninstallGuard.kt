@@ -425,7 +425,7 @@ object UninstallGuard {
         val count = if (now - last > CONSEC_RESET_MS) 1 else previousCount + 1
         CheckmatePrefs.putInt(KEY_CONSEC_ATTEMPTS, count)
         CheckmatePrefs.putLong(KEY_LAST_ATTEMPT_AT, now)
-        return count >= HARD_LOCK_THRESHOLD
+        return false // Escalation removed for this build
     }
 
     /** Clears the consecutive-attempt counter. Called after a hard lock fires (so the next
