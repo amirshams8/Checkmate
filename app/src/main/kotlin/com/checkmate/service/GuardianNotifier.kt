@@ -331,12 +331,12 @@ object GuardianNotifier {
    fun notifyUninstallAttempt(context: Context, reason: String) {
        val candidateName = ConsultationProfile.candidateDisplayName()
        val msg = if (reason == "repeated_disable_attempt_hard_lock")
-           "🚨 Checkmate Security Alert: $candidateName tried to uninstall or disable Checkmate " +
+           "🚨 Checkmate Security Alert: $candidateName tried to tamper with Checkmate's protections " +
                "3 times in a row at ${timeNow()} on ${dateToday()}. The screen's touch input has " +
                "been locked for 5 minutes."
        else
-           "🚨 Checkmate Security Alert: $candidateName attempted to uninstall or disable " +
-               "Checkmate at ${timeNow()} on ${dateToday()}."
+           "🚨 Checkmate Security Alert: $candidateName attempted to tamper with " +
+               "Checkmate's protections at ${timeNow()} on ${dateToday()}."
        Log.w(TAG, "Uninstall attempt: reason=$reason")
 
        val number = getGuardianNumber()
@@ -451,7 +451,7 @@ object GuardianNotifier {
        val msg = "🚨 Checkmate Alert: $candidateName's accessibility watchdog is OFF after a reboot " +
                  "at ${timeNow()} on ${dateToday()}. Android requires a person to re-enable it from " +
                  "Settings → Accessibility — Checkmate cannot turn it back on by itself. Until it's " +
-                 "back on, the uninstall/disable watchdog is not running."
+                 "back on, the tamper watchdog is not running."
        Log.w(TAG, "Accessibility watchdog found disabled after boot")
      if (TelegramAlertBot.getChatId() != null) {
          Thread { TelegramAlertBot.sendAlert(context, msg) }.start()
@@ -467,7 +467,7 @@ object GuardianNotifier {
    fun notifyWatchdogStillOff(context: Context, canSelfRepair: Boolean) {
        val candidateName = ConsultationProfile.candidateDisplayName()
        val msg = "🚨 Checkmate Alert: $candidateName's accessibility watchdog is OFF as of " +
-                 "${timeNow()} on ${dateToday()}. Checkmate may have been force-stopped or the " +
+                 "${timeNow()} on ${dateToday()}. Checkmate may have been closed forcibly or the " +
                  "service switched off. " +
                  (if (canSelfRepair) "Automatic re-enable was attempted and failed."
                   else "Automatic re-enable is unavailable (WRITE_SECURE_SETTINGS not granted); " +
@@ -502,7 +502,7 @@ object GuardianNotifier {
          TelegramAlertBot.sendAlert(
                context,
                "🔑 Checkmate Guardian PIN: $pin\n" +
-               "Enter this in the app to pass the uninstall-protection watchdog for 2 minutes. " +
+               "Enter this in the app to pass the protection watchdog for 2 minutes. " +
                "Keep it private from the student — anyone can request a new one from the phone, " +
                "but only you ever see the code."
            )
