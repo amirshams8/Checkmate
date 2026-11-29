@@ -86,6 +86,13 @@ object BrowserLock {
      */
     val NIGHT_PACKAGES: Set<String> = setOf("com.anthropic.claude")
 
+    /**
+     * Websites blocked in every browser at ALL times, including the 16:30-18:00 free slot when
+     * the browsers themselves are open. Checked by AppAutomationService's URL scan (address bar
+     * read, Back on a match). Independent of Work Mode, like the rest of this object.
+     */
+    val ALWAYS_BLOCKED_DOMAINS: Set<String> = setOf("claude.ai")
+
     /** True while the trusted clock is inside 23:00-06:00. */
     fun isNight(
         cal: Calendar = Calendar.getInstance().apply { timeInMillis = TrustedTime.nowMillis() }

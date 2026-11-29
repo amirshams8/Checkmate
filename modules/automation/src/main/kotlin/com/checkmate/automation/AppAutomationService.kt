@@ -18,6 +18,7 @@ import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
 import android.widget.TextView
 import com.checkmate.workmode.BootGapGuard
+import com.checkmate.workmode.BrowserLock
 import com.checkmate.workmode.DistractionGuard
 import com.checkmate.workmode.DomainPolicy
 import com.checkmate.workmode.KillGapGuard
@@ -538,8 +539,9 @@ class AppAutomationService : AccessibilityService() {
         }
 
         // ── Work Mode: blocked website check ─────────────────────────────────
-        if (DomainPolicy.urlCheckActive(WorkModeManager.isEnforcing(), WorkModeManager.isInPostSkipLockdown()) &&
-            pkg in BROWSER_PACKAGES) {
+        // M51: the URL scan always runs for browsers (claude.ai is blocked even in the 16:30-18:00
+        // free slot), including installed browsers that are not in BROWSER_PACKAGES.
+        if (pkg in BROWSER_PACKAGES || pkg in BrowserLock.targets(applicationContext)) {
             if (event.eventType == AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED ||
                 event.eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED) {
                 checkAndBlockUrl(pkg)
@@ -818,7 +820,7 @@ class AppAutomationService : AccessibilityService() {
             enforcing = WorkModeManager.isEnforcing(),
             inLockdown = WorkModeManager.isInPostSkipLockdown(),
             blocked = WorkModeManager.getBlockedDomains()
-        )
+        ) + BrowserLock.ALWAYS_BLOCKED_DOMAINS
         val matched = DomainPolicy.match(hostname, blockedDomains) ?: return
 
         Log.w(TAG, "Blocked domain matched: $matched — going back")
