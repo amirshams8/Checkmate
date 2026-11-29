@@ -743,16 +743,7 @@ class AppAutomationService : AccessibilityService() {
         // full-duration hard lock — the same touch-swallowing overlay used everywhere else in
         // this class, just held for HARD_LOCK_DURATION_MS instead of POST_DETECT_BLOCK_MS.
         val hardLock = UninstallGuard.recordGuardedAttempt()
-        if (hardLock) {
-            Log.w(GUARD_TAG, "3rd consecutive disable/uninstall attempt — hard-locking touch for 5 minutes")
-            blockTouchesBriefly(UninstallGuard.HARD_LOCK_DURATION_MS)
-            UninstallGuard.resetConsecutiveAttempts() // next hard lock needs a fresh burst
-        } else {
-            // Extend/refresh the block to cover the Home transition itself — the pre-check
-            // block above was only sized for classification, not for GLOBAL_ACTION_HOME
-            // actually taking effect.
-            blockTouchesBriefly(POST_DETECT_BLOCK_MS)
-        }
+        blockTouchesBriefly(POST_DETECT_BLOCK_MS)
         // This screen is now CONFIRMED guarded — record how long that confirmation
         // covers so no later "not guarded" classification from an unrelated event
         // (e.g. a notification-drawer swipe) can tear this block down early.
