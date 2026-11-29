@@ -175,6 +175,24 @@ object WorkModeManager {
     fun isEnforcing(): Boolean = _isActive.value || WorkModeSchedule.isWithinScheduledWindow()
 
     /**
+     * M51 build: true when ANY app block must run right now — Work Mode enforcement, or the
+     * browser/Play Store lock ([BrowserLock]: everything outside the 16:30-18:00 slot). The
+     * app-bounce and window-sweep paths key off this; website blocking still keys off
+     * [isEnforcing], since the browsers themselves are blocked whenever [BrowserLock] is on.
+     */
+    fun isBlocking(): Boolean = isEnforcing() || BrowserLock.isActive()
+
+    /**
+     * M51 build: the packages to bounce right now. The Work Mode blocklist only while
+     * [isEnforcing] (so a holiday easing still applies to it), plus [BrowserLock.targets]
+     * while the browser lock is on. Essential packages are exempted by the callers, as before.
+     */
+    fun effectiveBlockedApps(context: Context): Set<String> {
+        val base = if (isEnforcing()) getBlockedApps() else emptySet()
+        return if (BrowserLock.isActive()) base + BrowserLock.targets(context) else base
+    }
+
+    /**
      * True when Work Mode settings (Blocked Apps, Blocked Websites, Focus
      * Cycle toggles, Guardian Telegram Chat ID) must be read-only in the UI.
      *
@@ -413,6 +431,7 @@ object WorkModeManager {
         result.add(HIKCONNECT_PKG)
         // Camera is always allowed (Work Mode, lockdown and screen-time lock).
         result.add("com.oplus.camera")
+        result.add("com.sec.android.app.camera")   // Samsung Camera (M51)
         // Guardian-extendable list — same comma-separated storage pattern as
         // "escalation_watchlist" above.
         val extra = CheckmatePrefs.getString(KEY_ESSENTIAL_EXTRA, "") ?: ""

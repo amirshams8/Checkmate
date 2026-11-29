@@ -301,9 +301,9 @@ class AppAutomationService : AccessibilityService() {
             // post-skip lockdown is active (SweepPolicy) — a lockdown outside the scheduled
             // window used to leave floating copies of watchlist apps unswept.
             val blocked = SweepPolicy.sweepTargets(
-                enforcing = WorkModeManager.isEnforcing(),
+                enforcing = WorkModeManager.isBlocking(),
                 inLockdown = WorkModeManager.isInPostSkipLockdown(),
-                blocked = WorkModeManager.getBlockedApps(),
+                blocked = WorkModeManager.effectiveBlockedApps(applicationContext),
                 watchlist = WorkModeManager.getEscalationWatchlist()
             )
             if (blocked.isEmpty()) {
@@ -434,7 +434,7 @@ class AppAutomationService : AccessibilityService() {
         // floating window does, and the only signal we get when a blocked app
         // that is already running is dragged back up into a floating window.
         if (event.eventType == AccessibilityEvent.TYPE_WINDOWS_CHANGED) {
-            if (SweepPolicy.sweepActive(WorkModeManager.isEnforcing(), WorkModeManager.isInPostSkipLockdown()) ||
+            if (SweepPolicy.sweepActive(WorkModeManager.isBlocking(), WorkModeManager.isInPostSkipLockdown()) ||
                 floatCoverView != null) sweepBlockedWindows()
             return
         }
@@ -503,10 +503,10 @@ class AppAutomationService : AccessibilityService() {
         // ── Work Mode: blocked app check ─────────────────────────────────────
         // isEnforcing() (not the raw isActive flag) so the hardcoded window
         // blocks apps even when no manual task session is running.
-        if (WorkModeManager.isEnforcing() &&
+        if (WorkModeManager.isBlocking() &&
             event.eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED) {
 
-            val blockedApps = WorkModeManager.getBlockedApps()
+            val blockedApps = WorkModeManager.effectiveBlockedApps(applicationContext)
             // essentialPackages() (launcher, dialer, Settings, Checkmate, ChatGPT, Claude) was
             // defined but never consulted, so those exemptions never took effect.
             if (pkg in blockedApps && pkg !in WorkModeManager.essentialPackages(applicationContext)) {
@@ -525,14 +525,14 @@ class AppAutomationService : AccessibilityService() {
         // (never STATE_CHANGED once it is up), and Home leaves the window alive. Any
         // activity from a blocked package, or any window switch, re-checks the full
         // window list. Throttled inside sweepBlockedWindows().
-        val sweepEnforcing = WorkModeManager.isEnforcing()
+        val sweepEnforcing = WorkModeManager.isBlocking()
         val sweepLockdown = WorkModeManager.isInPostSkipLockdown()
         if (SweepPolicy.sweepActive(sweepEnforcing, sweepLockdown) &&
             (event.eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED ||
                 (event.eventType == AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED &&
                     pkg in SweepPolicy.sweepTargets(
                         sweepEnforcing, sweepLockdown,
-                        WorkModeManager.getBlockedApps(), WorkModeManager.getEscalationWatchlist()
+                        WorkModeManager.effectiveBlockedApps(applicationContext), WorkModeManager.getEscalationWatchlist()
                     )))) {
             sweepBlockedWindows()
         }

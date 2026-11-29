@@ -46,6 +46,7 @@ object ScreenTimeLock {
         "org.telegram.messenger",                       // Telegram
         "com.oneplus.calculator",                       // Calculator
         "com.oplus.camera",                             // Camera (always allowed)
+        "com.sec.android.app.camera",                   // Samsung Camera (M51)
         // The rest of the Music folder:
         "com.sony.songpal",                             // Music Center
         "com.sony.songpal.mdr",                         // Sound Connect

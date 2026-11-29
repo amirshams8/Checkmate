@@ -175,7 +175,7 @@ object ForegroundPinGate {
     private fun isBlockedAppGated(app: Context, pkg: String): Boolean {
         if (BootGapGuard.isAccessibilityLive()) return false
         if (pkg in essential(app)) return false
-        if (WorkModeManager.isEnforcing() && pkg in WorkModeManager.getBlockedApps()) return true
+        if (WorkModeManager.isBlocking() && pkg in WorkModeManager.effectiveBlockedApps(app)) return true
         return WorkModeManager.isInPostSkipLockdown() && pkg in WorkModeManager.getEscalationWatchlist()
     }
 
