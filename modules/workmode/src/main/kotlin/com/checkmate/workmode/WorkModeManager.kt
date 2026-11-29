@@ -180,7 +180,7 @@ object WorkModeManager {
      * app-bounce and window-sweep paths key off this; website blocking still keys off
      * [isEnforcing], since the browsers themselves are blocked whenever [BrowserLock] is on.
      */
-    fun isBlocking(): Boolean = isEnforcing() || BrowserLock.isActive()
+    fun isBlocking(): Boolean = isEnforcing() || BrowserLock.isActive() || BrowserLock.isNight()
 
     /**
      * M51 build: the packages to bounce right now. The Work Mode blocklist only while
@@ -189,7 +189,9 @@ object WorkModeManager {
      */
     fun effectiveBlockedApps(context: Context): Set<String> {
         val base = if (isEnforcing()) getBlockedApps() else emptySet()
-        return if (BrowserLock.isActive()) base + BrowserLock.targets(context) else base
+        val withBrowsers = if (BrowserLock.isActive()) base + BrowserLock.targets(context) else base
+        // Night curfew (23:00-06:00): the Claude app, on top of the browser lock.
+        return if (BrowserLock.isNight()) withBrowsers + BrowserLock.NIGHT_PACKAGES else withBrowsers
     }
 
     /**

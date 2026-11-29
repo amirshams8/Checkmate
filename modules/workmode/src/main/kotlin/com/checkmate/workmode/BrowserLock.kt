@@ -75,6 +75,25 @@ object BrowserLock {
         cal: Calendar = Calendar.getInstance().apply { timeInMillis = TrustedTime.nowMillis() }
     ): Boolean = !WorkModeSchedule.isInFreeWindow(cal)
 
+    /** 24h hour the night curfew begins (11 PM) / ends on the next calendar day (6 AM). */
+    const val NIGHT_START_HOUR = 23
+    const val NIGHT_END_HOUR = 6
+
+    /**
+     * Apps blocked only during the 23:00-06:00 night curfew: the Claude app. The claude.ai
+     * website needs no separate rule here: every browser is already blocked all night
+     * ([isActive] is always true then, the free slot is 16:30-18:00), so it cannot be opened.
+     */
+    val NIGHT_PACKAGES: Set<String> = setOf("com.anthropic.claude")
+
+    /** True while the trusted clock is inside 23:00-06:00. */
+    fun isNight(
+        cal: Calendar = Calendar.getInstance().apply { timeInMillis = TrustedTime.nowMillis() }
+    ): Boolean {
+        val hour = cal.get(Calendar.HOUR_OF_DAY)
+        return hour >= NIGHT_START_HOUR || hour < NIGHT_END_HOUR
+    }
+
     /** Every installed app that can open a plain https:// link (i.e. a browser). Cached for 60 s. */
     private fun installedBrowsers(context: Context): Set<String> {
         val now = SystemClock.elapsedRealtime()
