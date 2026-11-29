@@ -8,8 +8,9 @@ import android.os.SystemClock
 import java.util.Calendar
 
 /**
- * BrowserLock — M51 build: Play Store, Chrome, Samsung Internet and every other browser are
- * blocked at ALL times except the daily 16:30-18:00 free slot.
+ * BrowserLock — M51 build: Play Store, the Claude app, Chrome, Samsung Internet and every other
+ * browser (so the claude.ai website too) are blocked at ALL times except the daily 16:30-18:00
+ * free slot.
  *
  * App block only (the normal blocked-app path in AppAutomationService / ForegroundPinGate):
  * a blocked app is bounced Home, floating windows are swept and covered. No touch freeze.
@@ -33,6 +34,7 @@ object BrowserLock {
     /** Play Store plus known browsers. Package names, matched against the event package. */
     val PACKAGES: Set<String> = setOf(
         "com.android.vending",            // Play Store
+        "com.anthropic.claude",           // Claude app (the claude.ai website is covered: browsers are blocked too)
         // Browsers (superset of AppAutomationService.BROWSER_PACKAGES)
         "com.android.chrome",
         "com.chrome.beta",
@@ -74,32 +76,6 @@ object BrowserLock {
     fun isActive(
         cal: Calendar = Calendar.getInstance().apply { timeInMillis = TrustedTime.nowMillis() }
     ): Boolean = !WorkModeSchedule.isInFreeWindow(cal)
-
-    /** 24h hour the night curfew begins (11 PM) / ends on the next calendar day (6 AM). */
-    const val NIGHT_START_HOUR = 23
-    const val NIGHT_END_HOUR = 6
-
-    /**
-     * Apps blocked only during the 23:00-06:00 night curfew: the Claude app. The claude.ai
-     * website needs no separate rule here: every browser is already blocked all night
-     * ([isActive] is always true then, the free slot is 16:30-18:00), so it cannot be opened.
-     */
-    val NIGHT_PACKAGES: Set<String> = setOf("com.anthropic.claude")
-
-    /**
-     * Websites blocked in every browser at ALL times, including the 16:30-18:00 free slot when
-     * the browsers themselves are open. Checked by AppAutomationService's URL scan (address bar
-     * read, Back on a match). Independent of Work Mode, like the rest of this object.
-     */
-    val ALWAYS_BLOCKED_DOMAINS: Set<String> = setOf("claude.ai")
-
-    /** True while the trusted clock is inside 23:00-06:00. */
-    fun isNight(
-        cal: Calendar = Calendar.getInstance().apply { timeInMillis = TrustedTime.nowMillis() }
-    ): Boolean {
-        val hour = cal.get(Calendar.HOUR_OF_DAY)
-        return hour >= NIGHT_START_HOUR || hour < NIGHT_END_HOUR
-    }
 
     /** Every installed app that can open a plain https:// link (i.e. a browser). Cached for 60 s. */
     private fun installedBrowsers(context: Context): Set<String> {
