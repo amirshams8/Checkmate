@@ -687,7 +687,27 @@ class AppAutomationService : AccessibilityService() {
 
         val targetsCheckmate = lower.contains("checkmate") || lower.contains(SELF_PKG.lowercase())
         val isKnownSettingsSurface = pkg in UninstallGuard.WATCHED_PACKAGES
-        val isNamedGuardedScreen = UninstallGuard.looksLikeGuardedScreen(text, targetsCheckmate, isKnownSettingsSurface)
+        // BUGFIX (false GUARDED_FIRED from a WhatsApp notification body): isLikelySystemSurface()
+        // widens scanning to com.android.systemui so a genuine OEM Force-Stop/App-info bubble
+        // hosted there still gets caught (see the LOOPHOLE FIX comment above isWatchedForUninstall).
+        // That widening also covers the notification shade / heads-up notification view, whose text
+        // is arbitrary third-party message content — a WhatsApp message that happens to mention
+        // both "Checkmate" and "uninstall" (e.g. a guardian asking "did you uninstall Checkmate?")
+        // matched targetsCheckmate + GUARD_KEYWORDS_STRICT and fired the watchdog on an ordinary
+        // chat notification, with no guarded screen ever actually open. A real Force-Stop/
+        // Uninstall/Deactivate control is always an actionable button (isClickable); a
+        // notification's message body is plain, non-clickable text. So for a window reached ONLY
+        // via the isLikelySystemSurface prefix widening (not a literal WATCHED_PACKAGES member,
+        // which is the case covering the notification shade), require the STRICT-keyword match to
+        // come from a clickable node. Genuine WATCHED_PACKAGES Settings/OEM-Settings screens are
+        // unaffected — this only tightens the widened, name-agnostic systemui path the false fire
+        // came through.
+        val isWidenedSystemSurface = !isKnownSettingsSurface && UninstallGuard.isLikelySystemSurface(pkg)
+        val isNamedGuardedScreen = if (isWidenedSystemSurface) {
+            targetsCheckmate && hasClickableStrictMatch(root, pkg)
+        } else {
+            UninstallGuard.looksLikeGuardedScreen(text, targetsCheckmate, isKnownSettingsSurface)
+        }
         val isDeviceAdminPrompt  = UninstallGuard.isDeviceAdminPrompt(text)
         // Developer Options is intentionally unguarded — see UninstallGuard's note.
         val isDevOptionsScreen   = false
@@ -790,6 +810,32 @@ class AppAutomationService : AccessibilityService() {
             for (i in 0 until node.childCount) node.getChild(i)?.let { stack.add(it) }
         }
         return sb.toString()
+    }
+
+    /**
+     * Like [collectAllText]'s same-package filter, but only counts a GUARD_KEYWORDS_STRICT
+     * match when it comes from a clickable node — an actual "Uninstall"/"Force stop"/
+     * "Deactivate" button — not from plain, non-interactive text such as a notification's
+     * message body. See the BUGFIX note at this function's call site in checkGuardedScreen()
+     * for why this matters specifically on the isLikelySystemSurface() widened-systemui path
+     * (notification shade / heads-up notification content).
+     */
+    private fun hasClickableStrictMatch(root: AccessibilityNodeInfo, expectedPkg: String): Boolean {
+        val stack = ArrayDeque<AccessibilityNodeInfo>()
+        stack.add(root)
+        var visited = 0
+        while (stack.isNotEmpty() && visited < 400) {
+            val node = stack.removeFirst()
+            visited++
+            if (node.packageName?.toString() == expectedPkg && node.isClickable) {
+                val nodeText = (
+                    (node.text?.toString() ?: "") + " " + (node.contentDescription?.toString() ?: "")
+                ).lowercase()
+                if (UninstallGuard.GUARD_KEYWORDS_STRICT.any { nodeText.contains(it) }) return true
+            }
+            for (i in 0 until node.childCount) node.getChild(i)?.let { stack.add(it) }
+        }
+        return false
     }
 
     // ── URL scanning ──────────────────────────────────────────────────────────
