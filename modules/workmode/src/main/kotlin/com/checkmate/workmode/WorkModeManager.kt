@@ -372,6 +372,9 @@ object WorkModeManager {
         // Never block Checkmate's own UI.
         result.add(context.packageName)
 
+        // Tailscale (fleet remote access) is always allowed.
+        result.add("com.tailscale.ipn")
+
         // Fixed doubt-solving exemption.
         result.add(CHATGPT_PKG)
         result.add(GOOGLE_PKG)
