@@ -26,11 +26,12 @@ object ScrollGuard {
 
     private const val TAG = "ScrollGuard"
 
-    /** Packages this watches. Not user/guardian-configurable — always on, per product decision. */
-    val WATCHED_PACKAGES = setOf(
-        "com.instagram.android",
-        "com.google.android.youtube"
-    )
+    /**
+     * M51 build: scroll guard DISABLED for Instagram and YouTube (empty set = nothing is watched,
+     * so AppAutomationService never counts scrolls or bounces Home). To bring it back, restore
+     * "com.instagram.android" and "com.google.android.youtube" here.
+     */
+    val WATCHED_PACKAGES: Set<String> = emptySet()
 
     /** Consecutive scrolls (each no more than [SCROLL_PAUSE_RESET_MS] apart) before bouncing home. */
     const val SCROLL_THRESHOLD = 15

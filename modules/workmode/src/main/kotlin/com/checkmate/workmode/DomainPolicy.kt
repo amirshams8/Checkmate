@@ -28,17 +28,28 @@ object DomainPolicy {
         "reddit.com"
     )
 
-    /** True when the browser URL check must run: Work Mode enforcement OR a post-skip lockdown. */
-    fun urlCheckActive(enforcing: Boolean, inLockdown: Boolean): Boolean = enforcing || inLockdown
+    /**
+     * True when the browser URL check must run: Work Mode enforcement, a post-skip lockdown,
+     * or (M51 build) the [BrowserLock] being on.
+     */
+    fun urlCheckActive(enforcing: Boolean, inLockdown: Boolean, browserLock: Boolean = false): Boolean =
+        enforcing || inLockdown || browserLock
 
     /**
-     * Domains treated as blocked: the guardian's blocked list while enforcing, and that list
-     * plus [LOCKDOWN_DOMAINS] while a lockdown is active. Empty when neither applies.
+     * Domains treated as blocked: the guardian's blocked list while enforcing, that list
+     * plus [LOCKDOWN_DOMAINS] while a lockdown is active, and (M51 build) [BrowserLock.DOMAINS]
+     * (claude.ai only) while the browser lock is on. Empty when none applies.
      */
-    fun blockedDomains(enforcing: Boolean, inLockdown: Boolean, blocked: Set<String>): Set<String> {
+    fun blockedDomains(
+        enforcing: Boolean,
+        inLockdown: Boolean,
+        blocked: Set<String>,
+        browserLock: Boolean = false
+    ): Set<String> {
         val result = mutableSetOf<String>()
         if (enforcing || inLockdown) result += blocked
         if (inLockdown) result += LOCKDOWN_DOMAINS
+        if (browserLock) result += BrowserLock.DOMAINS
         return result
     }
 

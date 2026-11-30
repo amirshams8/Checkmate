@@ -39,6 +39,19 @@ class DomainPolicyTest {
     }
 
     @Test
+    fun browserLockBlocksOnlyClaudeAi() {
+        // M51: the lock alone (no enforcement, no lockdown) must block claude.ai and nothing else.
+        assertTrue(DomainPolicy.urlCheckActive(enforcing = false, inLockdown = false, browserLock = true))
+        val domains = DomainPolicy.blockedDomains(false, false, guardian, browserLock = true)
+        assertEquals(setOf("claude.ai"), domains)
+        assertEquals("claude.ai", DomainPolicy.match("claude.ai", domains))
+        assertEquals("claude.ai", DomainPolicy.match("code.claude.ai", domains))
+        assertNull(DomainPolicy.match("instagram.com", domains))
+        assertNull(DomainPolicy.match("youtube.com", domains))
+        assertNull(DomainPolicy.match("notclaude.ai", domains))
+    }
+
+    @Test
     fun matchDoesNotHitLookalikeHosts() {
         val domains = DomainPolicy.blockedDomains(false, true, emptySet())
         assertNull(DomainPolicy.match("notyoutube.com", domains))

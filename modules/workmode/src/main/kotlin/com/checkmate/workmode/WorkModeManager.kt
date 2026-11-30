@@ -176,9 +176,9 @@ object WorkModeManager {
 
     /**
      * M51 build: true when ANY app block must run right now — Work Mode enforcement, or the
-     * browser/Play Store lock ([BrowserLock]: everything outside the 16:30-18:00 slot). The
-     * app-bounce and window-sweep paths key off this; website blocking still keys off
-     * [isEnforcing], since the browsers themselves are blocked whenever [BrowserLock] is on.
+     * Play Store / Claude app lock ([BrowserLock]: everything outside the 16:30-18:00 slot). The
+     * app-bounce and window-sweep paths key off this; website blocking (claude.ai only, via
+     * [DomainPolicy]) is gated separately in AppAutomationService.
      */
     fun isBlocking(): Boolean = isEnforcing() || BrowserLock.isActive()
 
