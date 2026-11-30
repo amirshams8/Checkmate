@@ -4,8 +4,8 @@ import android.content.Context
 import java.util.Calendar
 
 /**
- * BrowserLock — M51 build: the Play Store, the Claude app and the claude.ai website (in any
- * browser) are blocked at ALL times except the daily 16:30-18:00 free slot.
+ * BrowserLock — M51 build: the Play Store, the Claude app, Chrome, Brave and the claude.ai website
+ * (in any other browser) are blocked at ALL times except the daily 16:30-18:00 free slot.
  *
  * NARROWED (misfire fix): this used to block every browser plus every installed app that
  * resolves a plain https:// link (PackageManager probe). That dynamic layer swept up the
@@ -31,7 +31,9 @@ object BrowserLock {
     /** Apps bounced while the lock is on. Package names, matched against the event package. */
     val PACKAGES: Set<String> = setOf(
         "com.android.vending",            // Play Store
-        "com.anthropic.claude"            // Claude app
+        "com.anthropic.claude",           // Claude app
+        "com.android.chrome",             // Chrome
+        "com.brave.browser"               // Brave
     )
 
     /** Websites blocked in browsers while the lock is on (host or any subdomain). */

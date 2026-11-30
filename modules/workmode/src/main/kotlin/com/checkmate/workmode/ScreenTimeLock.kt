@@ -60,7 +60,12 @@ object ScreenTimeLock {
     private var cachedAllowed: Set<String> = emptySet()
     private var cachedAllowedAt = -ALLOWED_CACHE_MS
 
-    fun isEnabled(): Boolean = (CheckmatePrefs.getString(KEY_ENABLED, "") ?: "") != "0"
+    /**
+     * M51 build: the daily screen-time lock is DISABLED (always off), whatever the saved toggle
+     * says, so [isLocked] / [shouldBlock] never fire. To bring it back, restore the original
+     * line: `(CheckmatePrefs.getString(KEY_ENABLED, "") ?: "") != "0"`.
+     */
+    fun isEnabled(): Boolean = false
 
     fun setEnabled(enabled: Boolean) {
         CheckmatePrefs.putString(KEY_ENABLED, if (enabled) "1" else "0")
