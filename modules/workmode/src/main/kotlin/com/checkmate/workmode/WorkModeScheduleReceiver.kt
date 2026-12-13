@@ -38,6 +38,7 @@ class WorkModeScheduleReceiver : BroadcastReceiver() {
         CheckmatePrefs.init(context)
         CheckmateState.init(context)
         TrustedTime.refreshIfNeeded(context)
+        FreeWindowLocation.refreshIfDue(context)
         WorkModeManager.evaluateSchedule(context)
     }
 
@@ -46,6 +47,8 @@ class WorkModeScheduleReceiver : BroadcastReceiver() {
         private const val REQUEST_CODE_END           = 4472
         private const val REQUEST_CODE_SPECIAL_END    = 4473
         private const val REQUEST_CODE_START          = 4474
+        private const val REQUEST_CODE_LOCATION_DECIDE = 4475
+        private const val REQUEST_CODE_AWAY_END        = 4476
 
         /** Registers (or re-registers) the four daily boundary alarms. Safe to call repeatedly. */
         fun scheduleDailyAlarms(context: Context) {
@@ -68,6 +71,12 @@ class WorkModeScheduleReceiver : BroadcastReceiver() {
                 context, am, REQUEST_CODE_SPECIAL_END,
                 hour = WorkModeSchedule.SPECIAL_END_HOUR,
                 minute = WorkModeSchedule.SPECIAL_END_MINUTE
+            )
+            // Location-aware free window: 15:00 samples home/away, 15:15 is the away-day boundary.
+            scheduleDailyAlarmAt(context, am, REQUEST_CODE_LOCATION_DECIDE, hour = 15, minute = 0)
+            scheduleDailyAlarmAt(
+                context, am, REQUEST_CODE_AWAY_END,
+                hour = FreeWindowLocation.AWAY_END_HOUR, minute = FreeWindowLocation.AWAY_END_MINUTE
             )
         }
 

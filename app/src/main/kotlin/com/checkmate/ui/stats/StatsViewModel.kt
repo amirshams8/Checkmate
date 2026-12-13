@@ -205,7 +205,7 @@ class StatsViewModel : ViewModel() {
         // Sun/Wed only; the extra window now applies every day, matching WorkModeSchedule.
         rangeMillis(
             WorkModeSchedule.END_HOUR, 0,
-            WorkModeSchedule.SPECIAL_END_HOUR, WorkModeSchedule.SPECIAL_END_MINUTE
+            WorkModeSchedule.specialEndHour(), WorkModeSchedule.specialEndMinute()
         )?.let { ranges.add(it) }
 
         // Start of tonight's usual window: 18:00 onward, clipped to now.

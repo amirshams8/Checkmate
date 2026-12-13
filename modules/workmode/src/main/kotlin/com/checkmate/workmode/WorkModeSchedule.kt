@@ -51,6 +51,19 @@ object WorkModeSchedule {
     const val SPECIAL_END_HOUR = 16
     const val SPECIAL_END_MINUTE = 30
 
+    /**
+     * Today's actual end of the extra lock window / start of the free window: 15:15 when
+     * [FreeWindowLocation] decided at 15:00 that Sir is away from home (coaching, travelling),
+     * otherwise the 16:30 default (at home, undecided, or no usable location fix).
+     */
+    fun specialEndHour(
+        cal: Calendar = Calendar.getInstance().apply { timeInMillis = TrustedTime.nowMillis() }
+    ): Int = if (FreeWindowLocation.isAwayToday(cal)) FreeWindowLocation.AWAY_END_HOUR else SPECIAL_END_HOUR
+
+    fun specialEndMinute(
+        cal: Calendar = Calendar.getInstance().apply { timeInMillis = TrustedTime.nowMillis() }
+    ): Int = if (FreeWindowLocation.isAwayToday(cal)) FreeWindowLocation.AWAY_END_MINUTE else SPECIAL_END_MINUTE
+
     /** Human-readable label for display in Settings only — not configurable from there. */
     const val LABEL =
         "6:00 PM \u2013 4:30 PM daily, with a 4:30 PM \u2013 6:00 PM gap"
@@ -82,8 +95,10 @@ object WorkModeSchedule {
         fun withinSpecialWindow(): Boolean {
             val afterSpecialStart = hour > SPECIAL_START_HOUR ||
                 (hour == SPECIAL_START_HOUR && minute >= SPECIAL_START_MINUTE)
-            val beforeSpecialEnd = hour < SPECIAL_END_HOUR ||
-                (hour == SPECIAL_END_HOUR && minute < SPECIAL_END_MINUTE)
+            val endH = specialEndHour(cal)
+            val endM = specialEndMinute(cal)
+            val beforeSpecialEnd = hour < endH ||
+                (hour == endH && minute < endM)
             return afterSpecialStart && beforeSpecialEnd
         }
 
@@ -130,8 +145,10 @@ object WorkModeSchedule {
     ): Boolean {
         val hour = cal.get(Calendar.HOUR_OF_DAY)
         val minute = cal.get(Calendar.MINUTE)
-        val afterFreeStart = hour > SPECIAL_END_HOUR ||
-            (hour == SPECIAL_END_HOUR && minute >= SPECIAL_END_MINUTE)
+        val endH = specialEndHour(cal)
+        val endM = specialEndMinute(cal)
+        val afterFreeStart = hour > endH ||
+            (hour == endH && minute >= endM)
         return afterFreeStart && hour < START_HOUR
     }
 

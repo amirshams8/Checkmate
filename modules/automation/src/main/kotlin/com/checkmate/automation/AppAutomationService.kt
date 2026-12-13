@@ -20,6 +20,7 @@ import android.widget.TextView
 import com.checkmate.workmode.BootGapGuard
 import com.checkmate.workmode.DistractionGuard
 import com.checkmate.workmode.DomainPolicy
+import com.checkmate.workmode.FreeWindowLocation
 import com.checkmate.workmode.KillGapGuard
 import com.checkmate.workmode.LockdownSweepRequest
 import com.checkmate.workmode.NightCurfew
@@ -490,6 +491,7 @@ class AppAutomationService : AccessibilityService() {
         if (now - lastScheduleCheckAt > 30_000L) {
             lastScheduleCheckAt = now
             TrustedTime.refreshIfNeeded(applicationContext)
+            FreeWindowLocation.refreshIfDue(applicationContext)
             WorkModeManager.evaluateSchedule(applicationContext)
             // T8b: liveness heartbeat for KillGapGuard (throttled inside).
             KillGapGuard.heartbeat(applicationContext)
