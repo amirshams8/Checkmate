@@ -101,6 +101,7 @@ class AppAutomationService : AccessibilityService() {
     // happens at most once per 30s even though accessibility events can
     // fire dozens of times a second.
     private var lastScheduleCheckAt = 0L
+    private var lastScreenTimeCheckAt = 0L
 
     // Last foreground package, used only to detect when a ScrollGuard-watched
     // app leaves the foreground so its scroll session resets cleanly.
@@ -495,13 +496,20 @@ class AppAutomationService : AccessibilityService() {
         }
 
         // ── Daily screen-time lock ─────────────────────────────────────────────
-        // Once today's total screen time reaches the limit (3 h), only the allowlist in
-        // ScreenTimeLock stays usable. Independent of Work Mode; quiet bounce, no attempt
+        // Once today's total screen time reaches the limit (3 h), or one limited app reaches
+        // its own cap (2 h), apps outside the allowlist in ScreenTimeLock are bounced. Independent of Work Mode; quiet bounce, no attempt
         // recording, so it never feeds the guardian-alert counter.
-        if (event.eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED &&
-            ScreenTimeLock.shouldBlock(applicationContext, pkg)) {
-            bounceScreenTimeApp(pkg)
-            return
+        // Also re-checked on throttled content-change events: a movie playing in one player
+        // emits no window-state events, so the limits could otherwise never trip mid-playback.
+        val screenTimeCheck = event.eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED ||
+            (event.eventType == AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED &&
+                now - lastScreenTimeCheckAt > 15_000L)
+        if (screenTimeCheck) {
+            if (event.eventType != AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED) lastScreenTimeCheckAt = now
+            if (ScreenTimeLock.shouldBlock(applicationContext, pkg)) {
+                bounceScreenTimeApp(pkg)
+                return
+            }
         }
 
         // ── Anti-scroll: always-on doomscroll interrupt for Reels/Shorts ───────
