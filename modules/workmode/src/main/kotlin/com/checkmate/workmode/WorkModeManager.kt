@@ -425,6 +425,24 @@ object WorkModeManager {
     }
 
     /**
+     * Distraction apps [GatewayDistractionEnforcer] may block and uninstall when the learning
+     * gateway is used: the guardian's saved "blocked_apps" picker list, the fixed
+     * [DEFAULT_ESCALATION_WATCHLIST], and the guardian's "escalation_watchlist" extras.
+     *
+     * Deliberately NOT [getBlockedApps]: that also folds in [AFTER_FREE_PERIOD_BLOCKED_APPS]
+     * (Phone Manager, MX Player), which are blocked on a schedule — blocking them is policy,
+     * uninstalling them would not be. Nor the dynamic overdue top app ([setOverdueTopApp]): it
+     * is whatever the student happened to use most, not a declared distraction. Callers still
+     * subtract [essentialPackages].
+     */
+    fun getDistractionCandidates(): Set<String> {
+        fun csv(key: String): Set<String> =
+            (CheckmatePrefs.getString(key, "") ?: "")
+                .split(",").map { it.trim() }.filter { it.isNotBlank() }.toSet()
+        return csv("blocked_apps") + DEFAULT_ESCALATION_WATCHLIST + csv("escalation_watchlist")
+    }
+
+    /**
      * Returns package names of apps to block. Stored as comma-separated values under
      * "blocked_apps" (via AppSelectorScreen).
      */

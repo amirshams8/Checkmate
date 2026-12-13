@@ -20,7 +20,10 @@ import android.widget.TextView
 import com.checkmate.workmode.BootGapGuard
 import com.checkmate.workmode.DistractionGuard
 import com.checkmate.workmode.DomainPolicy
+import com.checkmate.workmode.ForegroundPinGate
 import com.checkmate.workmode.FreeWindowLocation
+import com.checkmate.workmode.GatewayDistractionEnforcer
+import com.checkmate.workmode.GatewayEnforcementPolicy
 import com.checkmate.workmode.KillGapGuard
 import com.checkmate.workmode.LockdownSweepRequest
 import com.checkmate.workmode.NightCurfew
@@ -483,6 +486,18 @@ class AppAutomationService : AccessibilityService() {
 
         val pkg = event.packageName?.toString() ?: return
 
+        // ── Learning-gateway distraction enforcement: confirm OUR uninstall dialog ──
+        // GatewayDistractionEnforcer launched the system uninstall dialog for a distraction app
+        // and is waiting on it. Android won't let a normal app remove another app silently, so
+        // the confirm button is clicked here — but only while that request is fresh and only
+        // when the dialog names exactly that app (a dialog the student opened for some other
+        // app is never touched). Does not return: the guards below still see this event.
+        if (pkg in ForegroundPinGate.UNINSTALL_SURFACES &&
+            (event.eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED ||
+                event.eventType == AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED)) {
+            confirmPendingGatewayUninstall(pkg)
+        }
+
         // ── Hardcoded schedule reconciliation ──────────────────────────────────
         // Keeps Work Mode's forced 18:00-07:00 window (plus the extra daily 01:00-16:30 window) enforced even if the
         // student never starts a task, or if the process restarted mid-window
@@ -688,6 +703,49 @@ class AppAutomationService : AccessibilityService() {
                 rootInActiveWindow?.let { tryTypeAndSend(it) }
             }, 1200)
         }
+    }
+
+    // ── Learning-gateway uninstall confirmation ─────────────────────────────────
+
+    /**
+     * Clicks the confirm button of the system uninstall dialog if, and only if,
+     * [GatewayDistractionEnforcer] has a fresh pending request and this window is that app's
+     * uninstall confirmation (see [GatewayEnforcementPolicy.isUninstallDialogFor]).
+     */
+    private fun confirmPendingGatewayUninstall(pkg: String) {
+        val label = GatewayDistractionEnforcer.pendingUninstallLabel() ?: return
+        val root = rootInActiveWindow ?: return
+        if (root.packageName?.toString() != pkg) return
+        if (!GatewayEnforcementPolicy.isUninstallDialogFor(collectAllText(root, pkg), label)) return
+        val button = findUninstallConfirmButton(root, pkg) ?: return
+        if (button.performAction(AccessibilityNodeInfo.ACTION_CLICK)) {
+            UninstallGuard.logDebugTrail("GATEWAY_UNINSTALL_CONFIRMED label=$label pkg=$pkg")
+            GatewayDistractionEnforcer.onUninstallDialogConfirmed(applicationContext)
+        }
+    }
+
+    /**
+     * The clickable OK/Uninstall button of the uninstall dialog. Matches exact button text only
+     * (never "Cancel"), and accepts the node itself or its direct parent as the clickable target.
+     */
+    private fun findUninstallConfirmButton(root: AccessibilityNodeInfo, expectedPkg: String): AccessibilityNodeInfo? {
+        val stack = ArrayDeque<AccessibilityNodeInfo>()
+        stack.add(root)
+        var visited = 0
+        while (stack.isNotEmpty() && visited < 400) {
+            val node = stack.removeFirst()
+            visited++
+            if (node.packageName?.toString() == expectedPkg) {
+                val t = node.text?.toString() ?: node.contentDescription?.toString()
+                if (t != null && GatewayEnforcementPolicy.isConfirmButtonText(t)) {
+                    if (node.isClickable) return node
+                    val parent = node.parent
+                    if (parent != null && parent.isClickable) return parent
+                }
+            }
+            for (i in 0 until node.childCount) node.getChild(i)?.let { stack.add(it) }
+        }
+        return null
     }
 
     // ── Uninstall / disable watchdog ────────────────────────────────────────────

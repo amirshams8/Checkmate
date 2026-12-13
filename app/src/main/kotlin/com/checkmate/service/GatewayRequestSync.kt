@@ -17,6 +17,7 @@ import com.checkmate.planner.model.StudyTask
 import com.checkmate.planner.model.TaskState
 import com.checkmate.planner.model.TaskType
 import com.checkmate.testmate.TestmateApi
+import com.checkmate.workmode.GatewayDistractionEnforcer
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.sync.Mutex
@@ -143,6 +144,17 @@ object GatewayRequestSync {
         val token = token() ?: return 0
         val pending = pull(base, token) ?: return 0
         if (pending.isEmpty()) return 0
+
+        // The learning gateway is being used: sweep the student's distraction apps (Usage Access
+        // check -> block -> uninstall). Throttled and failure-contained inside the enforcer, so it
+        // can never delay or change how a request is decided.
+        try {
+            GatewayDistractionEnforcer.onGatewayUsed(context, "gateway_request")
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Log.w(TAG, "distraction sweep failed: ${e.message}", e)
+        }
 
         var reported = 0
         for (req in pending) {
