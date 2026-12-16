@@ -36,4 +36,24 @@ object SweepPolicy {
         if (inLockdown) result += watchlist
         return result
     }
+
+    /**
+     * How long a blocked window may keep showing up in the window list, after the bounce,
+     * before a near-full-screen window is no longer trusted to be a normal app that Home is
+     * about to remove.
+     */
+    const val FULLSCREEN_SURVIVAL_MS = 1500L
+
+    /**
+     * Whether the sweep must cover the offending window.
+     *
+     * LOOPHOLE (ColorOS/OxygenOS Flexible Window, mWindowingMode=100): a flexible/floating
+     * window opened from Smart Sidebar, or resized past 90% of the display, reports
+     * full-screen bounds, so the size check alone took it for a normal full-screen app and
+     * skipped the cover. GLOBAL_ACTION_HOME does not dismiss that window type, so the blocked
+     * app stayed open and uncovered. A window that is still listed [survivedMs] after the
+     * bounce is one Home cannot close, whatever size it reports, so it is covered too.
+     */
+    fun shouldCover(isNearFullScreen: Boolean, survivedMs: Long): Boolean =
+        !isNearFullScreen || survivedMs >= FULLSCREEN_SURVIVAL_MS
 }

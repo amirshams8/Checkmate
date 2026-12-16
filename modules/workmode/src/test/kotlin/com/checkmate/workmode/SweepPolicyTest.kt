@@ -50,4 +50,31 @@ class SweepPolicyTest {
         )
         assertEquals(blocked + watchlist, targets)
     }
+
+    @Test
+    fun smallFloatingWindowIsCoveredImmediately() {
+        assertTrue(SweepPolicy.shouldCover(isNearFullScreen = false, survivedMs = 0L))
+    }
+
+    @Test
+    fun freshFullScreenWindowIsNotCovered() {
+        // A normal full-screen app: Home removes it, a cover would only flash.
+        assertFalse(SweepPolicy.shouldCover(isNearFullScreen = true, survivedMs = 0L))
+        assertFalse(
+            SweepPolicy.shouldCover(
+                isNearFullScreen = true, survivedMs = SweepPolicy.FULLSCREEN_SURVIVAL_MS - 1
+            )
+        )
+    }
+
+    @Test
+    fun fullScreenBoundsThatSurviveTheBounceAreCovered() {
+        // ColorOS Flexible Window (mWindowingMode=100) resized past 90%: full-screen bounds,
+        // but Home does not dismiss it.
+        assertTrue(
+            SweepPolicy.shouldCover(
+                isNearFullScreen = true, survivedMs = SweepPolicy.FULLSCREEN_SURVIVAL_MS
+            )
+        )
+    }
 }

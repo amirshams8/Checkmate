@@ -262,6 +262,10 @@ class AppAutomationService : AccessibilityService() {
 
     private val lastBounceAt = mutableMapOf<String, Long>()
     private var lastWindowSweepAt = 0L
+    // uptime of the first sweep in the current unbroken run that saw a blocked window; 0 = none.
+    // Lets a window that reports full-screen bounds but survives the bounce (ColorOS Flexible
+    // Window, mWindowingMode=100) be told apart from a normal full-screen app. See SweepPolicy.
+    private var offenderSeenSince = 0L
     private var floatCoverView: TextView? = null
     private val floatCoverRect = Rect()
     private val sweepAgainRunnable = Runnable { sweepBlockedWindows(force = true) }
@@ -315,6 +319,7 @@ class AppAutomationService : AccessibilityService() {
                 watchlist = WorkModeManager.getEscalationWatchlist()
             )
             if (blocked.isEmpty()) {
+                offenderSeenSince = 0L
                 removeFloatCover()
                 return
             }
@@ -336,20 +341,24 @@ class AppAutomationService : AccessibilityService() {
             }
 
             if (offender == null) {
+                offenderSeenSince = 0L
                 removeFloatCover()
                 return
             }
+            if (offenderSeenSince == 0L) offenderSeenSince = nowMs
 
             bounceBlockedApp(offender, SWEEP_REPEAT_BOUNCE_MS)
 
             val dm = resources.displayMetrics
             val screenArea = dm.widthPixels.toLong() * dm.heightPixels.toLong()
             val isNearFullScreen = union.width().toLong() * union.height().toLong() >= screenArea * 9 / 10
-            if (isNearFullScreen) {
+            if (SweepPolicy.shouldCover(isNearFullScreen, nowMs - offenderSeenSince)) {
+                // Not full-screen, or full-screen bounds that Home failed to remove (ColorOS
+                // Flexible Window, mWindowingMode=100, resized past 90%): cover it.
+                showFloatCover(union)
+            } else {
                 // A normal full-screen app: Home removes it, a cover would only flash.
                 removeFloatCover()
-            } else {
-                showFloatCover(union)
             }
             // Keep watching until the offending window is really gone.
             touchBlockerHandler.postDelayed(sweepAgainRunnable, WINDOW_SWEEP_RECHECK_MS)
