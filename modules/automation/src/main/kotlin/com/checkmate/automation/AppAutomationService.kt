@@ -398,8 +398,10 @@ class AppAutomationService : AccessibilityService() {
             val alreadyCoveredSamePkg = floatCoverView != null && floatCoverPkg == offender
             if (!coverPaused && SweepPolicy.shouldCover(isNearFullScreen, nowMs - offenderSeenSince, alreadyCoveredSamePkg)) {
                 // Not full-screen, already covered before resizing, or full-screen bounds that
-                // Home failed to remove (ColorOS Flexible Window, mWindowingMode=100): cover it.
+                // Home failed to remove (ColorOS Flexible Window, mWindowingMode=100): cover it
+                // and request a force-kill via the local killer daemon.
                 showFloatCover(union, offender, isNearFullScreen)
+                ForegroundPinGate.requestForceKill(applicationContext, offender)
             } else {
                 // A normal full-screen app (or paused for Recents): don't flash a cover yet.
                 removeFloatCoverViewOnly()
