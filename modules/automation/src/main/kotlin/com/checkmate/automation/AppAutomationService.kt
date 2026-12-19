@@ -540,6 +540,7 @@ class AppAutomationService : AccessibilityService() {
         // job is done, and lets it flush the deferred guardian alert now that WhatsApp
         // automation can actually complete.
         BootGapGuard.onAccessibilityConnected(applicationContext)
+        ForegroundPinGate.onOpenRecents = { performGlobalAction(GLOBAL_ACTION_RECENTS) }
         // T8b: the watchdog is live again; start (or resume) its heartbeat.
         KillGapGuard.heartbeat(applicationContext)
     }
@@ -1198,6 +1199,7 @@ class AppAutomationService : AccessibilityService() {
         touchBlockerHandler.removeCallbacks(curfewTickRunnable)
         removeTouchBlocker()
         removeFloatCover()
+        ForegroundPinGate.onOpenRecents = null
         BootGapGuard.onAccessibilityDisconnected()
         // T8b: orderly shutdown (e.g. disabled through the guardian-PIN-gated path), not a kill.
         KillGapGuard.onServiceDestroyed()

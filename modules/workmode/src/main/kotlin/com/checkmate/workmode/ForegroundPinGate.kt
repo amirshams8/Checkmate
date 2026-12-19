@@ -7,8 +7,13 @@ import android.content.Context
 import android.content.Intent
 import android.graphics.Color
 import android.graphics.PixelFormat
+import android.media.AudioAttributes
+import android.media.AudioFocusRequest
+import android.media.AudioManager
+import android.os.Build
 import android.os.Handler
 import android.os.HandlerThread
+import android.os.Looper
 import android.os.SystemClock
 import android.provider.Settings
 import android.util.Log
@@ -77,6 +82,15 @@ object ForegroundPinGate {
     private const val LOCAL_KILLER_HOST = "127.0.0.1"
     private const val LOCAL_KILLER_PORT = 18923
     private const val KILL_DEBOUNCE_MS = 1_000L
+    private const val RECENTS_PAUSE_MS = 1_800L
+
+    /**
+     * Hook wired by AppAutomationService to open Recents (GLOBAL_ACTION_RECENTS) when
+     * the student taps the full-screen opaque cover to swipe away a stuck maximized
+     * ColorOS Flexible Window (especially when Wireless Debugging / ADB is off).
+     */
+    @Volatile var onOpenRecents: (() -> Boolean)? = null
+    @Volatile private var overlayPausedUntilMs = 0L
 
     private val lastKillRequestAt = ConcurrentHashMap<String, Long>()
     private val recentlyForceKilled = ConcurrentHashMap<String, Long>()
@@ -126,6 +140,61 @@ object ForegroundPinGate {
     }
 
     private var overlayOpaque = false
+    private var audioManagerRef: AudioManager? = null
+    private var audioFocusRequest: AudioFocusRequest? = null
+    private var holdingAudioFocus = false
+    private val audioFocusListener = AudioManager.OnAudioFocusChangeListener { /* no-op */ }
+
+    @Suppress("DEPRECATION")
+    private fun grabAudioFocus(app: Context) {
+        if (holdingAudioFocus) return
+        try {
+            val am = app.getSystemService(Context.AUDIO_SERVICE) as? AudioManager ?: return
+            audioManagerRef = am
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                val attrs = AudioAttributes.Builder()
+                    .setUsage(AudioAttributes.USAGE_MEDIA)
+                    .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+                    .build()
+                val req = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN)
+                    .setAudioAttributes(attrs)
+                    .setAcceptsDelayedFocusGain(false)
+                    .setOnAudioFocusChangeListener(audioFocusListener)
+                    .build()
+                am.requestAudioFocus(req)
+                audioFocusRequest = req
+            } else {
+                am.requestAudioFocus(
+                    audioFocusListener,
+                    AudioManager.STREAM_MUSIC,
+                    AudioManager.AUDIOFOCUS_GAIN
+                )
+            }
+            holdingAudioFocus = true
+        } catch (e: Exception) {
+            Log.w(TAG, "audio focus grab failed", e)
+        }
+    }
+
+    @Suppress("DEPRECATION")
+    private fun releaseAudioFocus() {
+        if (!holdingAudioFocus) return
+        holdingAudioFocus = false
+        val am = audioManagerRef
+        val req = audioFocusRequest
+        audioFocusRequest = null
+        try {
+            if (am != null) {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && req != null) {
+                    am.abandonAudioFocusRequest(req)
+                } else {
+                    am.abandonAudioFocus(audioFocusListener)
+                }
+            }
+        } catch (e: Exception) {
+            Log.w(TAG, "audio focus release failed", e)
+        }
+    }
 
     private fun showOverlay(app: Context, opaque: Boolean = false) {
         try {
@@ -134,7 +203,12 @@ object ForegroundPinGate {
             ui.post {
                 try {
                     if (overlayView != null && overlayOpaque != opaque) {
-                        removeOverlay()
+                        removeOverlayOnUi()
+                    }
+                    if (opaque) {
+                        // Pause any video/audio playing underneath the maximized Flexible Window
+                        // even when Wireless Debugging / ADB force-stop is unavailable.
+                        grabAudioFocus(app)
                     }
                     if (overlayView == null) {
                         val wm = app.getSystemService(Context.WINDOW_SERVICE) as WindowManager
@@ -149,11 +223,20 @@ object ForegroundPinGate {
                         )
                         val view: View = if (opaque) {
                             TextView(app).apply {
-                                text = "Blocked by Checkmate\n\nClosing blocked window…"
+                                text = "Blocked by Checkmate\n\nTap to open Recents and close"
                                 setTextColor(Color.WHITE)
                                 setBackgroundColor(0xFF111111.toInt())
                                 gravity = Gravity.CENTER
                                 textSize = 17f
+                                setOnClickListener {
+                                    // Brief pause so the student can swipe away a stuck maximized
+                                    // ColorOS Flexible Window from Recents when ADB is off; if not
+                                    // dismissed, the loop puts the cover right back up.
+                                    overlayPausedUntilMs = SystemClock.elapsedRealtime() + RECENTS_PAUSE_MS
+                                    removeOverlayOnUi()
+                                    val opened = try { onOpenRecents?.invoke() == true } catch (_: Exception) { false }
+                                    if (!opened) goHome(app)
+                                }
                             }
                         } else {
                             View(app)
@@ -219,7 +302,17 @@ object ForegroundPinGate {
     }
 
     private fun removeOverlay() {
+        val ui = uiHandler
+        if (ui != null && Looper.myLooper() != ui.looper) {
+            ui.post { removeOverlayOnUi() }
+        } else {
+            removeOverlayOnUi()
+        }
+    }
+
+    private fun removeOverlayOnUi() {
         uiHandler?.removeCallbacks(removeOverlayRunnable)
+        releaseAudioFocus()
         val view = overlayView ?: return
         val wm = overlayWindowManager
         overlayView = null
@@ -339,13 +432,16 @@ object ForegroundPinGate {
                             // Accessibility is live yet this blocked app stayed ACTIVITY_RESUMED
                             // past A11Y_BLIND_PERSIST_MS -> maximized ColorOS mWindowingMode=100
                             // Flexible Window hidden from Accessibility. Cover it with an opaque
-                            // TYPE_APPLICATION_OVERLAY, request force-stop, and bounce Home.
-                            showOverlay(app, opaque = true)
-                            requestForceKill(app, pkg)
-                            if (t - lastFiredAt >= REFIRE_MS) {
-                                lastFiredAt = t
-                                DistractionGuard.recordAppAttempt(app, pkg)
-                                goHome(app)
+                            // TYPE_APPLICATION_OVERLAY (plus audio-focus pause), request force-stop,
+                            // and bounce Home — unless briefly paused for Recents dismissal.
+                            if (t >= overlayPausedUntilMs) {
+                                showOverlay(app, opaque = true)
+                                requestForceKill(app, pkg)
+                                if (t - lastFiredAt >= REFIRE_MS) {
+                                    lastFiredAt = t
+                                    DistractionGuard.recordAppAttempt(app, pkg)
+                                    goHome(app)
+                                }
                             }
                         } else if (t - lastFiredAt >= REFIRE_MS) {
                             fireStreak = if (t - lastFiredAt <= ESCALATE_WITHIN_MS) fireStreak + 1 else 1
