@@ -42,7 +42,14 @@ object SweepPolicy {
      * before a near-full-screen window is no longer trusted to be a normal app that Home is
      * about to remove.
      */
-    const val FULLSCREEN_SURVIVAL_MS = 1500L
+    const val FULLSCREEN_SURVIVAL_MS = 550L
+
+    /**
+     * Grace window for a single transient sweep frame where ColorOS returns `w.root == null`
+     * during a Home transition animation — prevents resetting the survival timer or dropping
+     * an active cover mid-bounce.
+     */
+    const val TRANSIENT_MISS_GRACE_MS = 900L
 
     /**
      * Whether the sweep must cover the offending window.
@@ -52,8 +59,11 @@ object SweepPolicy {
      * full-screen bounds, so the size check alone took it for a normal full-screen app and
      * skipped the cover. GLOBAL_ACTION_HOME does not dismiss that window type, so the blocked
      * app stayed open and uncovered. A window that is still listed [survivedMs] after the
-     * bounce is one Home cannot close, whatever size it reports, so it is covered too.
+     * bounce — or that was already covered before resizing to full-screen — is covered too.
      */
-    fun shouldCover(isNearFullScreen: Boolean, survivedMs: Long): Boolean =
-        !isNearFullScreen || survivedMs >= FULLSCREEN_SURVIVAL_MS
+    fun shouldCover(
+        isNearFullScreen: Boolean,
+        survivedMs: Long,
+        alreadyCoveredSamePkg: Boolean = false
+    ): Boolean = !isNearFullScreen || alreadyCoveredSamePkg || survivedMs >= FULLSCREEN_SURVIVAL_MS
 }

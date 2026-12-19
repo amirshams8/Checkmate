@@ -262,12 +262,16 @@ class AppAutomationService : AccessibilityService() {
 
     private val lastBounceAt = mutableMapOf<String, Long>()
     private var lastWindowSweepAt = 0L
-    // uptime of the first sweep in the current unbroken run that saw a blocked window; 0 = none.
+    // uptime of the first sweep in the current run that saw a blocked window; 0 = none.
     // Lets a window that reports full-screen bounds but survives the bounce (ColorOS Flexible
     // Window, mWindowingMode=100) be told apart from a normal full-screen app. See SweepPolicy.
+    private var offenderPkg: String? = null
     private var offenderSeenSince = 0L
+    private var offenderLastSeenAt = 0L
     private var floatCoverView: TextView? = null
+    private var floatCoverPkg: String? = null
     private val floatCoverRect = Rect()
+    private var coverPausedUntilMs = 0L
     private val sweepAgainRunnable = Runnable { sweepBlockedWindows(force = true) }
 
     /**
@@ -319,7 +323,9 @@ class AppAutomationService : AccessibilityService() {
                 watchlist = WorkModeManager.getEscalationWatchlist()
             )
             if (blocked.isEmpty()) {
+                offenderPkg = null
                 offenderSeenSince = 0L
+                offenderLastSeenAt = 0L
                 removeFloatCover()
                 return
             }
@@ -341,24 +347,62 @@ class AppAutomationService : AccessibilityService() {
             }
 
             if (offender == null) {
+                val activeRoot = rootInActiveWindow
+                if (activeRoot != null) {
+                    val p = activeRoot.packageName?.toString()
+                    if (p != null && p in blocked && p !in essential) {
+                        activeRoot.getBoundsInScreen(tmp)
+                        if (!tmp.isEmpty) {
+                            union.set(tmp)
+                            offender = p
+                        }
+                    }
+                    @Suppress("DEPRECATION")
+                    activeRoot.recycle()
+                }
+            }
+
+            if (offender == null) {
+                // Transient-miss grace: ColorOS can drop w.root for a single frame during the
+                // Home bounce animation. Don't reset offenderSeenSince or drop an active cover
+                // until the window has been absent past TRANSIENT_MISS_GRACE_MS (unless paused
+                // for Recents dismissal).
+                val coverPaused = nowMs < coverPausedUntilMs
+                if (!coverPaused && offenderSeenSince != 0L &&
+                    nowMs - offenderLastSeenAt < SweepPolicy.TRANSIENT_MISS_GRACE_MS
+                ) {
+                    touchBlockerHandler.postDelayed(sweepAgainRunnable, WINDOW_SWEEP_RECHECK_MS)
+                    return
+                }
+                offenderPkg = null
                 offenderSeenSince = 0L
+                offenderLastSeenAt = 0L
                 removeFloatCover()
                 return
             }
-            if (offenderSeenSince == 0L) offenderSeenSince = nowMs
 
-            bounceBlockedApp(offender, SWEEP_REPEAT_BOUNCE_MS)
+            if (offenderPkg != offender || offenderSeenSince == 0L) {
+                offenderPkg = offender
+                offenderSeenSince = nowMs
+            }
+            offenderLastSeenAt = nowMs
+
+            val coverPaused = nowMs < coverPausedUntilMs
+            if (!coverPaused) {
+                bounceBlockedApp(offender, SWEEP_REPEAT_BOUNCE_MS)
+            }
 
             val dm = resources.displayMetrics
             val screenArea = dm.widthPixels.toLong() * dm.heightPixels.toLong()
             val isNearFullScreen = union.width().toLong() * union.height().toLong() >= screenArea * 9 / 10
-            if (SweepPolicy.shouldCover(isNearFullScreen, nowMs - offenderSeenSince)) {
-                // Not full-screen, or full-screen bounds that Home failed to remove (ColorOS
-                // Flexible Window, mWindowingMode=100, resized past 90%): cover it.
-                showFloatCover(union)
+            val alreadyCoveredSamePkg = floatCoverView != null && floatCoverPkg == offender
+            if (!coverPaused && SweepPolicy.shouldCover(isNearFullScreen, nowMs - offenderSeenSince, alreadyCoveredSamePkg)) {
+                // Not full-screen, already covered before resizing, or full-screen bounds that
+                // Home failed to remove (ColorOS Flexible Window, mWindowingMode=100): cover it.
+                showFloatCover(union, offender, isNearFullScreen)
             } else {
-                // A normal full-screen app: Home removes it, a cover would only flash.
-                removeFloatCover()
+                // A normal full-screen app (or paused for Recents): don't flash a cover yet.
+                removeFloatCoverViewOnly()
             }
             // Keep watching until the offending window is really gone.
             touchBlockerHandler.postDelayed(sweepAgainRunnable, WINDOW_SWEEP_RECHECK_MS)
@@ -367,7 +411,7 @@ class AppAutomationService : AccessibilityService() {
         }
     }
 
-    private fun showFloatCover(r: Rect) {
+    private fun showFloatCover(r: Rect, pkg: String, isNearFullScreen: Boolean) {
         val lp = WindowManager.LayoutParams(
             r.width(),
             r.height(),
@@ -382,42 +426,70 @@ class AppAutomationService : AccessibilityService() {
         lp.x = r.left
         lp.y = r.top
 
+        val coverLabel = if (isNearFullScreen) {
+            "Blocked by Checkmate\n\nTap to open Recents and close"
+        } else {
+            "Blocked by Checkmate"
+        }
+
         val existing = floatCoverView
         if (existing == null) {
             val tv = TextView(this).apply {
-                text = "Blocked by Checkmate"
+                text = coverLabel
                 setTextColor(Color.WHITE)
                 setBackgroundColor(0xFF111111.toInt())
                 gravity = Gravity.CENTER
                 textSize = 16f
+                setOnClickListener {
+                    // Brief pause so the student can swipe away a stuck maximized
+                    // ColorOS Flexible Window from Recents; if not dismissed, the
+                    // sweep puts the cover right back up.
+                    coverPausedUntilMs = SystemClock.uptimeMillis() + 1_800L
+                    removeFloatCoverViewOnly()
+                    performGlobalAction(GLOBAL_ACTION_RECENTS)
+                    touchBlockerHandler.removeCallbacks(sweepAgainRunnable)
+                    touchBlockerHandler.postDelayed(sweepAgainRunnable, 1_900L)
+                }
             }
             try {
                 windowManager.addView(tv, lp)
                 floatCoverView = tv
+                floatCoverPkg = pkg
                 floatCoverRect.set(r)
             } catch (e: Exception) {
                 Log.w(GUARD_TAG, "float cover failed to add", e)
             }
-        } else if (r != floatCoverRect) {
-            try {
-                windowManager.updateViewLayout(existing, lp)
-                floatCoverRect.set(r)
-            } catch (e: Exception) {
-                Log.w(GUARD_TAG, "float cover failed to update", e)
+        } else {
+            floatCoverPkg = pkg
+            if (existing.text?.toString() != coverLabel) {
+                existing.text = coverLabel
+            }
+            if (r != floatCoverRect) {
+                try {
+                    windowManager.updateViewLayout(existing, lp)
+                    floatCoverRect.set(r)
+                } catch (e: Exception) {
+                    Log.w(GUARD_TAG, "float cover failed to update", e)
+                }
             }
         }
     }
 
-    private fun removeFloatCover() {
-        touchBlockerHandler.removeCallbacks(sweepAgainRunnable)
+    private fun removeFloatCoverViewOnly() {
         val view = floatCoverView ?: return
         floatCoverView = null
+        floatCoverPkg = null
         floatCoverRect.setEmpty()
         try {
             windowManager.removeView(view)
         } catch (e: Exception) {
             Log.w(GUARD_TAG, "float cover failed to remove", e)
         }
+    }
+
+    private fun removeFloatCover() {
+        touchBlockerHandler.removeCallbacks(sweepAgainRunnable)
+        removeFloatCoverViewOnly()
     }
 
     // ── Night curfew (OnePlus build): fixed 23:00-06:00 touch freeze ───────────────────────

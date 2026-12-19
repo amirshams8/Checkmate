@@ -77,4 +77,15 @@ class SweepPolicyTest {
             )
         )
     }
+
+    @Test
+    fun resizingAlreadyCoveredWindowToFullScreenKeepsCover() {
+        assertTrue(
+            SweepPolicy.shouldCover(
+                isNearFullScreen = true,
+                survivedMs = 0L,
+                alreadyCoveredSamePkg = true
+            )
+        )
+    }
 }

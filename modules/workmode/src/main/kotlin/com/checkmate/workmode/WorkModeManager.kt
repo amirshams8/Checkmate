@@ -40,16 +40,22 @@ object WorkModeManager {
     )
 
     // Hardcoded additions to the blocklist, merged into getBlockedApps() so they survive the
-    // Blocked Apps picker rewriting "blocked_apps" and remote profile syncs. They are only
-    // blocked AFTER the free period (see WorkModeSchedule.isAfterFreePeriod) — i.e. during the
-    // usual 18:00-07:00 window — and stay reachable during the daytime lock and the free gap.
-    // Phone Manager (ColorOS/OxygenOS system app) can force-stop / freeze / clear data of other
-    // apps. Package confirmed on-device via `dumpsys window | grep mCurrentFocus`.
-    // MX Player (free "ad" build and Pro build) is blocked on the same schedule.
-    private val AFTER_FREE_PERIOD_BLOCKED_APPS = setOf(
-        "com.oplus.phonemanager",
+    // Blocked Apps picker rewriting "blocked_apps" and remote profile syncs.
+    // ALWAYS_BLOCKED_APPS are blocked during EVERY locked window (both the daytime 01:00-16:30
+    // lock and the usual 18:00-07:00 window — i.e. everywhere outside the 16:30-18:00 free slot).
+    // MX Player (free "ad" build and Pro build) is blocked on every locked window.
+    private val ALWAYS_BLOCKED_APPS = setOf(
         "com.mxtech.videoplayer.ad",
         "com.mxtech.videoplayer.pro"
+    )
+
+    // AFTER_FREE_PERIOD_BLOCKED_APPS are only blocked AFTER the free period (see
+    // WorkModeSchedule.isAfterFreePeriod) — i.e. during the usual 18:00-07:00 window — and stay
+    // reachable during the daytime lock and the free gap.
+    // Phone Manager (ColorOS/OxygenOS system app) can force-stop / freeze / clear data of other
+    // apps. Package confirmed on-device via `dumpsys window | grep mCurrentFocus`.
+    private val AFTER_FREE_PERIOD_BLOCKED_APPS = setOf(
+        "com.oplus.phonemanager"
     )
 
     // Mentor v2 (spec 3.5): skip-rate threshold that escalates the guardian-PIN lock.
@@ -448,8 +454,8 @@ object WorkModeManager {
      */
     fun getBlockedApps(): Set<String> {
         val saved = CheckmatePrefs.getString("blocked_apps", "") ?: ""
-        val base = saved.split(",").filter { it.isNotBlank() }.toSet()
-        // Hardcoded additions only apply once the free period is over (usual window).
+        val base = saved.split(",").filter { it.isNotBlank() }.toSet() + ALWAYS_BLOCKED_APPS
+        // Hardcoded after-free-period additions only apply once the free period is over (usual window).
         return if (WorkModeSchedule.isAfterFreePeriod()) base + AFTER_FREE_PERIOD_BLOCKED_APPS else base
     }
 
