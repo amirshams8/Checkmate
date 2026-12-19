@@ -504,6 +504,54 @@ class AppAutomationService : AccessibilityService() {
         removeFloatCoverViewOnly()
     }
 
+    // ── Full-screen TYPE_ACCESSIBILITY_OVERLAY for a11y-blind mWindowingMode=100 windows ───
+    // Driven by ForegroundPinGate (via UsageStatsManager) when ColorOS hides a maximized
+    // Flexible Window from Accessibility windows. Uses TYPE_ACCESSIBILITY_OVERLAY so it
+    // needs zero SYSTEM_ALERT_WINDOW permission and renders above mWindowingMode=100 even
+    // when Wireless Debugging / ADB is turned off.
+    private var blindFlexCoverView: TextView? = null
+
+    private fun setBlindFlexCover(show: Boolean) {
+        if (show) {
+            if (blindFlexCoverView != null) return
+            val lp = WindowManager.LayoutParams(
+                WindowManager.LayoutParams.MATCH_PARENT,
+                WindowManager.LayoutParams.MATCH_PARENT,
+                WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
+                WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                    WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
+                    WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
+                PixelFormat.OPAQUE
+            )
+            val tv = TextView(this).apply {
+                text = "Blocked by Checkmate\n\nTap to open Recents and close"
+                setTextColor(Color.WHITE)
+                setBackgroundColor(0xFF111111.toInt())
+                gravity = Gravity.CENTER
+                textSize = 17f
+                setOnClickListener {
+                    ForegroundPinGate.pauseBlindCoverForRecents()
+                    setBlindFlexCover(false)
+                    performGlobalAction(GLOBAL_ACTION_RECENTS)
+                }
+            }
+            try {
+                windowManager.addView(tv, lp)
+                blindFlexCoverView = tv
+            } catch (e: Exception) {
+                Log.w(GUARD_TAG, "blind flex cover failed to add", e)
+            }
+        } else {
+            val view = blindFlexCoverView ?: return
+            blindFlexCoverView = null
+            try {
+                windowManager.removeView(view)
+            } catch (e: Exception) {
+                Log.w(GUARD_TAG, "blind flex cover failed to remove", e)
+            }
+        }
+    }
+
     // ── Night curfew (OnePlus build): fixed 23:00-06:00 touch freeze ───────────────────────
     // Time-based on the trusted clock (NightCurfew), independent of any accessibility event so a
     // static screen can't outlast it: a self-rescheduling tick re-arms the existing touch-blocker
@@ -551,6 +599,7 @@ class AppAutomationService : AccessibilityService() {
         // automation can actually complete.
         BootGapGuard.onAccessibilityConnected(applicationContext)
         ForegroundPinGate.onOpenRecents = { performGlobalAction(GLOBAL_ACTION_RECENTS) }
+        ForegroundPinGate.onBlindCoverChanged = { show -> touchBlockerHandler.post { setBlindFlexCover(show) } }
         // T8b: the watchdog is live again; start (or resume) its heartbeat.
         KillGapGuard.heartbeat(applicationContext)
     }
@@ -1205,13 +1254,16 @@ class AppAutomationService : AccessibilityService() {
         Log.d(TAG, "Service interrupted")
         removeTouchBlocker()
         removeFloatCover()
+        setBlindFlexCover(false)
     }
 
     override fun onDestroy() {
         touchBlockerHandler.removeCallbacks(curfewTickRunnable)
         removeTouchBlocker()
         removeFloatCover()
+        setBlindFlexCover(false)
         ForegroundPinGate.onOpenRecents = null
+        ForegroundPinGate.onBlindCoverChanged = null
         BootGapGuard.onAccessibilityDisconnected()
         // T8b: orderly shutdown (e.g. disabled through the guardian-PIN-gated path), not a kill.
         KillGapGuard.onServiceDestroyed()

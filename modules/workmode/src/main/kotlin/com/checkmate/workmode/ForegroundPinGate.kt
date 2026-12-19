@@ -90,6 +90,17 @@ object ForegroundPinGate {
      * ColorOS Flexible Window (especially when Wireless Debugging / ADB is off).
      */
     @Volatile var onOpenRecents: (() -> Boolean)? = null
+    /**
+     * Wired by AppAutomationService while Accessibility is connected so the opaque cover
+     * for accessibility-blind mWindowingMode=100 windows is drawn as TYPE_ACCESSIBILITY_OVERLAY
+     * (needs no SYSTEM_ALERT_WINDOW permission and renders above ColorOS Flexible Windows).
+     */
+    @Volatile var onBlindCoverChanged: ((Boolean) -> Unit)? = null
+
+    fun pauseBlindCoverForRecents() {
+        overlayPausedUntilMs = SystemClock.elapsedRealtime() + RECENTS_PAUSE_MS
+        releaseAudioFocus()
+    }
     @Volatile private var overlayPausedUntilMs = 0L
 
     private val lastKillRequestAt = ConcurrentHashMap<String, Long>()
@@ -198,17 +209,25 @@ object ForegroundPinGate {
 
     private fun showOverlay(app: Context, opaque: Boolean = false) {
         try {
+            if (opaque) {
+                // Pause any video/audio playing underneath the maximized Flexible Window
+                // even when Wireless Debugging / ADB force-stop is unavailable.
+                grabAudioFocus(app)
+                // Prefer AppAutomationService's TYPE_ACCESSIBILITY_OVERLAY whenever
+                // Accessibility is live: needs no SYSTEM_ALERT_WINDOW permission and
+                // renders reliably above ColorOS mWindowingMode=100 Flexible Windows.
+                val a11yCover = onBlindCoverChanged
+                if (a11yCover != null) {
+                    a11yCover.invoke(true)
+                    return
+                }
+            }
             if (!Settings.canDrawOverlays(app)) return
             val ui = ensureUiHandler()
             ui.post {
                 try {
                     if (overlayView != null && overlayOpaque != opaque) {
                         removeOverlayOnUi()
-                    }
-                    if (opaque) {
-                        // Pause any video/audio playing underneath the maximized Flexible Window
-                        // even when Wireless Debugging / ADB force-stop is unavailable.
-                        grabAudioFocus(app)
                     }
                     if (overlayView == null) {
                         val wm = app.getSystemService(Context.WINDOW_SERVICE) as WindowManager
@@ -302,6 +321,8 @@ object ForegroundPinGate {
     }
 
     private fun removeOverlay() {
+        try { onBlindCoverChanged?.invoke(false) } catch (_: Exception) { }
+        releaseAudioFocus()
         val ui = uiHandler
         if (ui != null && Looper.myLooper() != ui.looper) {
             ui.post { removeOverlayOnUi() }
