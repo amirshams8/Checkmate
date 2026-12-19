@@ -346,11 +346,15 @@ object ForegroundPinGate {
     }
 
     /** True if [pkg] is currently a blocked Work Mode app or post-skip watchlist app. */
-    private fun isBlockedApp(app: Context, pkg: String): Boolean {
+    private fun isWorkModeBlocked(app: Context, pkg: String): Boolean {
         if (pkg in essential(app)) return false
         if (WorkModeManager.isEnforcing() && pkg in WorkModeManager.getBlockedApps()) return true
         return WorkModeManager.isInPostSkipLockdown() && pkg in WorkModeManager.getEscalationWatchlist()
     }
+
+    /** True if [pkg] is blocked by either Work Mode/lockdown OR the daily ScreenTimeLock. */
+    private fun isBlockedApp(app: Context, pkg: String): Boolean =
+        isWorkModeBlocked(app, pkg) || ScreenTimeLock.shouldBlock(app, pkg)
 
     /** Accessibility-free app lock: a Work Mode blocked app (or post-skip watchlist app) is in
      *  front while the accessibility watchdog that would normally bounce it is not live. */
@@ -439,7 +443,7 @@ object ForegroundPinGate {
                                 requestForceKill(app, pkg)
                                 if (t - lastFiredAt >= REFIRE_MS) {
                                     lastFiredAt = t
-                                    DistractionGuard.recordAppAttempt(app, pkg)
+                                    if (isWorkModeBlocked(app, pkg)) DistractionGuard.recordAppAttempt(app, pkg)
                                     goHome(app)
                                 }
                             }
@@ -447,7 +451,7 @@ object ForegroundPinGate {
                             fireStreak = if (t - lastFiredAt <= ESCALATE_WITHIN_MS) fireStreak + 1 else 1
                             lastFiredAt = t
                             if (blockedApp) {
-                                DistractionGuard.recordAppAttempt(app, pkg)
+                                if (isWorkModeBlocked(app, pkg)) DistractionGuard.recordAppAttempt(app, pkg)
                                 requestForceKill(app, pkg)
                             }
                             fire(app, pkg, escalate = fireStreak >= 2, blockedApp = blockedApp)

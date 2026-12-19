@@ -322,7 +322,8 @@ class AppAutomationService : AccessibilityService() {
                 blocked = WorkModeManager.getBlockedApps(),
                 watchlist = WorkModeManager.getEscalationWatchlist()
             )
-            if (blocked.isEmpty()) {
+            val screenTimeEnabled = ScreenTimeLock.isEnabled()
+            if (blocked.isEmpty() && !screenTimeEnabled) {
                 offenderPkg = null
                 offenderSeenSince = 0L
                 offenderLastSeenAt = 0L
@@ -330,6 +331,11 @@ class AppAutomationService : AccessibilityService() {
                 return
             }
             val essential = WorkModeManager.essentialPackages(applicationContext)
+
+            fun isSweepOffender(p: String): Boolean {
+                if (p in blocked && p !in essential) return true
+                return screenTimeEnabled && ScreenTimeLock.shouldBlock(applicationContext, p)
+            }
 
             var offender: String? = null
             val union = Rect()
@@ -339,7 +345,7 @@ class AppAutomationService : AccessibilityService() {
                 val p = root.packageName?.toString()
                 @Suppress("DEPRECATION")
                 root.recycle()
-                if (p == null || p !in blocked || p in essential) continue
+                if (p == null || !isSweepOffender(p)) continue
                 w.getBoundsInScreen(tmp)
                 if (tmp.isEmpty) continue
                 if (offender == null) union.set(tmp) else union.union(tmp)
@@ -350,7 +356,7 @@ class AppAutomationService : AccessibilityService() {
                 val activeRoot = rootInActiveWindow
                 if (activeRoot != null) {
                     val p = activeRoot.packageName?.toString()
-                    if (p != null && p in blocked && p !in essential) {
+                    if (p != null && isSweepOffender(p)) {
                         activeRoot.getBoundsInScreen(tmp)
                         if (!tmp.isEmpty) {
                             union.set(tmp)
@@ -389,7 +395,11 @@ class AppAutomationService : AccessibilityService() {
 
             val coverPaused = nowMs < coverPausedUntilMs
             if (!coverPaused) {
-                bounceBlockedApp(offender, SWEEP_REPEAT_BOUNCE_MS)
+                if (offender in blocked) {
+                    bounceBlockedApp(offender, SWEEP_REPEAT_BOUNCE_MS)
+                } else {
+                    bounceScreenTimeApp(offender)
+                }
             }
 
             val dm = resources.displayMetrics
@@ -564,6 +574,7 @@ class AppAutomationService : AccessibilityService() {
         // that is already running is dragged back up into a floating window.
         if (event.eventType == AccessibilityEvent.TYPE_WINDOWS_CHANGED) {
             if (SweepPolicy.sweepActive(WorkModeManager.isEnforcing(), WorkModeManager.isInPostSkipLockdown()) ||
+                ScreenTimeLock.isEnabled() ||
                 floatCoverView != null) sweepBlockedWindows()
             return
         }
@@ -609,6 +620,7 @@ class AppAutomationService : AccessibilityService() {
             if (event.eventType != AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED) lastScreenTimeCheckAt = now
             if (ScreenTimeLock.shouldBlock(applicationContext, pkg)) {
                 bounceScreenTimeApp(pkg)
+                sweepBlockedWindows(force = true)
                 return
             }
         }
