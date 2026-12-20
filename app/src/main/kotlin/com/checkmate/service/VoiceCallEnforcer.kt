@@ -340,11 +340,11 @@ object VoiceCallEnforcer {
                 ttsClient.newCall(req).execute().use { resp ->
                     if (!resp.isSuccessful) {
                         Log.w(TAG, "Local TTS port $port returned HTTP ${resp.code}")
-                        continue
+                        return@use
                     }
                     val contentType = resp.header("Content-Type").orEmpty().lowercase()
-                    val bodyBytes = resp.body?.bytes() ?: continue
-                    if (bodyBytes.isEmpty()) continue
+                    val bodyBytes = resp.body?.bytes() ?: return@use
+                    if (bodyBytes.isEmpty()) return@use
 
                     val outFile = File(context.cacheDir, "voice_call_${transactionId.hashCode()}.wav")
                     if (contentType.contains("application/json")) {
@@ -359,6 +359,7 @@ object VoiceCallEnforcer {
                             path.isNotBlank() && File(path).exists() -> {
                                 return@withContext File(path)
                             }
+                            else -> Unit
                         }
                     } else {
                         outFile.writeBytes(bodyBytes)
