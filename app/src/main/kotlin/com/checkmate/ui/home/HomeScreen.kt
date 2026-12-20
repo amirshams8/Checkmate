@@ -116,6 +116,7 @@ fun HomeScreen(navController: NavController, vm: HomeViewModel) {
                     completedCount   = state.completedToday,
                     totalCount       = state.tasks.size,
                     streakDays       = state.streakDays,
+                    attemptedQs      = state.todayAttemptedQs,
                     syncEnabled      = state.syncEnabled,
                     syncing          = state.syncing,
                     onSync           = { vm.syncNow() },
@@ -869,6 +870,7 @@ private fun HomeHeader(
     completedCount: Int,
     totalCount:     Int,
     streakDays:     Int,
+    attemptedQs:    Int? = null,
     syncEnabled:    Boolean = false,
     syncing:        Boolean = false,
     onSync:         () -> Unit = {},
@@ -924,6 +926,14 @@ private fun HomeHeader(
                     }
                 }
             }
+            if (attemptedQs != null) {
+                Surface(shape = RoundedCornerShape(20.dp), color = AccentGreen.copy(alpha = 0.12f)) {
+                    Row(modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp), verticalAlignment = Alignment.CenterVertically) {
+                        Text("${attemptedQs} Qs", fontSize = 12.sp, color = AccentGreen, fontWeight = FontWeight.SemiBold)
+                    }
+                }
+            }
+
             if (streakDays > 0) {
                 Surface(shape = RoundedCornerShape(20.dp), color = AccentGreen.copy(alpha = 0.12f)) {
                     Row(

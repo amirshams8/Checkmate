@@ -28,6 +28,8 @@ import com.checkmate.service.ProactiveMentor
 import com.checkmate.service.QbankDailyTaskManager
 import com.checkmate.service.ScreenCaptureManager
 import com.checkmate.service.TaskSyncManager
+import com.checkmate.testmate.TestmateApi
+import com.checkmate.testmate.TestmateDailyTargetOutcome
 import com.checkmate.workmode.WorkModeManager
 import kotlinx.coroutines.flow.*
 import kotlinx.coroutines.launch
@@ -36,6 +38,7 @@ data class HomeState(
     val tasks:             List<StudyTask> = emptyList(),
     val activeTaskId:      String?         = null,
     val completedToday:    Int             = 0,
+    val todayAttemptedQs:  Int?            = null,
     val streakDays:        Int             = 0,
     val psycheMessage:     String          = "",
     val consecutiveSkips:  Int             = 0,
@@ -86,7 +89,7 @@ class HomeViewModel : ViewModel() {
 
     init {
         _state.update { it.copy(syncEnabled = TaskSyncManager.isEnabled()) }
-        loadTodayPlan(); loadStreak(); loadPsycheMessage(); loadGapTaskSession()
+        loadTodayPlan(); loadStreak(); loadPsycheMessage(); loadGapTaskSession(); loadAttemptedQuestions()
         loadRetentionSessions()
         loadQbankSessions()
         pullSync()
@@ -126,6 +129,16 @@ class HomeViewModel : ViewModel() {
      * other one last did. See syncNow() for the manual on-demand version (HomeHeader's
      * sync button), which is the only way to re-check without relaunching the screen.
      */
+    fun loadAttemptedQuestions() {
+        viewModelScope.launch {
+            runCatching { TestmateApi.fetchDailyTarget() }
+                .onSuccess { outcome ->
+                    val target = (outcome as? TestmateDailyTargetOutcome.Success)?.target
+                    if (target != null) _state.update { it.copy(todayAttemptedQs = target.todayCompleted) }
+                }
+        }
+    }
+
     private fun pullSync() {
         if (!TaskSyncManager.isEnabled()) return
         Thread {
