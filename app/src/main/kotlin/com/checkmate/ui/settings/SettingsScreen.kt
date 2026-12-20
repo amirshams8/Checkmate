@@ -4,6 +4,7 @@ import android.app.admin.DevicePolicyManager
 import android.content.Context
 import android.content.Intent
 import android.net.Uri
+import android.os.Build
 import android.provider.Settings
 import androidx.compose.foundation.*
 import androidx.compose.foundation.layout.*
@@ -32,6 +33,8 @@ import com.checkmate.service.GuardianNotifier
 import com.checkmate.service.OutcomeLedgerSyncManager
 import com.checkmate.service.ProfileSyncManager
 import com.checkmate.service.QbankDailyTaskManager
+import com.checkmate.service.VoiceCallEnforcer
+import com.checkmate.service.VoicePersona
 import com.checkmate.testmate.TestmateApi
 import com.checkmate.ui.theme.*
 import com.checkmate.workmode.HolidaySchedule
@@ -1008,39 +1011,199 @@ private fun TaskSyncSettings() {
 
 @Composable
 private fun VoiceSettings(context: Context) {
+    val scope = rememberCoroutineScope()
     var ttsEnabled by remember {
         mutableStateOf(CheckmatePrefs.getBoolean("tts_enabled", true))
     }
+    var voiceCallsEnabled by remember {
+        mutableStateOf(VoiceCallEnforcer.isEnabled())
+    }
+    var selectedPersona by remember {
+        mutableStateOf(VoiceCallEnforcer.getPersona())
+    }
+    var muteMinutesLeft by remember {
+        mutableStateOf(VoiceCallEnforcer.remainingMuteMinutes())
+    }
+    var fullScreenAllowed by remember {
+        mutableStateOf(VoiceCallEnforcer.canUseFullScreenIntent(context))
+    }
+    var testCallInFlight by remember { mutableStateOf(false) }
 
-    Row(
-        modifier          = Modifier
-            .fillMaxWidth()
-            .padding(horizontal = 14.dp, vertical = 4.dp),
-        verticalAlignment = Alignment.CenterVertically
-    ) {
-        Icon(Icons.Default.RecordVoiceOver, null, tint = AccentGreen,
-            modifier = Modifier.size(20.dp))
-        Spacer(Modifier.width(12.dp))
-        Column(Modifier.weight(1f)) {
-            Text("Voice Feedback", fontSize = 14.sp, color = White90)
-            Text(
-                if (ttsEnabled) "Mentor speaks task summaries aloud" else "Voice feedback is off",
-                fontSize = 11.sp, color = White60
+    Column {
+        Row(
+            modifier          = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 14.dp, vertical = 4.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Icon(Icons.Default.RecordVoiceOver, null, tint = AccentGreen,
+                modifier = Modifier.size(20.dp))
+            Spacer(Modifier.width(12.dp))
+            Column(Modifier.weight(1f)) {
+                Text("Voice Feedback", fontSize = 14.sp, color = White90)
+                Text(
+                    if (ttsEnabled) "Mentor speaks task summaries aloud" else "Voice feedback is off",
+                    fontSize = 11.sp, color = White60
+                )
+            }
+            Switch(
+                checked         = ttsEnabled,
+                onCheckedChange = {
+                    ttsEnabled = it
+                    CheckmatePrefs.putBoolean("tts_enabled", it)
+                },
+                colors = SwitchDefaults.colors(
+                    checkedThumbColor   = BgDark,
+                    checkedTrackColor   = AccentGreen,
+                    uncheckedThumbColor = White60,
+                    uncheckedTrackColor = White10
+                )
             )
         }
-        Switch(
-            checked         = ttsEnabled,
-            onCheckedChange = {
-                ttsEnabled = it
-                CheckmatePrefs.putBoolean("tts_enabled", it)
-            },
-            colors = SwitchDefaults.colors(
-                checkedThumbColor   = BgDark,
-                checkedTrackColor   = AccentGreen,
-                uncheckedThumbColor = White60,
-                uncheckedTrackColor = White10
+
+        HorizontalDivider(color = White10)
+
+        // ── Master Voice Enforcement Calls toggle (intentionally outside WorkModeLockGate) ──
+        Row(
+            modifier          = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 14.dp, vertical = 8.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Icon(Icons.Default.PhoneInTalk, null, tint = AccentGreen,
+                modifier = Modifier.size(20.dp))
+            Spacer(Modifier.width(12.dp))
+            Column(Modifier.weight(1f)) {
+                Text("AI Voice Enforcement Calls", fontSize = 14.sp, color = White90)
+                Text(
+                    if (voiceCallsEnabled)
+                        "Full-screen incoming calls for overdue tasks (auto-silences in DND/Silent)"
+                    else
+                        "Off — overdue tasks fall back to standard silent notifications",
+                    fontSize = 11.sp, color = White60
+                )
+            }
+            Switch(
+                checked         = voiceCallsEnabled,
+                onCheckedChange = {
+                    voiceCallsEnabled = it
+                    VoiceCallEnforcer.setEnabled(context, it)
+                },
+                colors = SwitchDefaults.colors(
+                    checkedThumbColor   = BgDark,
+                    checkedTrackColor   = AccentGreen,
+                    uncheckedThumbColor = White60,
+                    uncheckedTrackColor = White10
+                )
             )
-        )
+        }
+
+        if (voiceCallsEnabled) {
+            HorizontalDivider(color = White10)
+
+            // ── Persona selector ──
+            Column(modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp)) {
+                Text("Caller Persona", fontSize = 12.sp, color = White60,
+                    modifier = Modifier.padding(bottom = 8.dp))
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    VoicePersona.entries.forEach { persona ->
+                        FilterChip(
+                            selected = selectedPersona == persona,
+                            onClick  = {
+                                selectedPersona = persona
+                                VoiceCallEnforcer.setPersona(persona)
+                            },
+                            label    = { Text(persona.displayName, fontSize = 12.sp) }
+                        )
+                    }
+                }
+            }
+
+            HorizontalDivider(color = White10)
+
+            // ── Quick Timed Mute (class / family) ──
+            Column(modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp)) {
+                Text(
+                    if (muteMinutesLeft > 0L) "Calls muted (${muteMinutesLeft}m remaining)"
+                    else "Temporary Mute (Class / Family)",
+                    fontSize = 12.sp,
+                    color    = if (muteMinutesLeft > 0L) AccentAmber else White60,
+                    modifier = Modifier.padding(bottom = 8.dp)
+                )
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OutlinedButton(
+                        onClick = {
+                            VoiceCallEnforcer.muteFor(context, 60 * 60_000L)
+                            muteMinutesLeft = VoiceCallEnforcer.remainingMuteMinutes()
+                        },
+                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp)
+                    ) { Text("Mute 1h", fontSize = 12.sp, color = White90) }
+                    OutlinedButton(
+                        onClick = {
+                            VoiceCallEnforcer.muteFor(context, 2 * 60 * 60_000L)
+                            muteMinutesLeft = VoiceCallEnforcer.remainingMuteMinutes()
+                        },
+                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp)
+                    ) { Text("Mute 2h", fontSize = 12.sp, color = White90) }
+                    if (muteMinutesLeft > 0L) {
+                        TextButton(
+                            onClick = {
+                                VoiceCallEnforcer.clearMute()
+                                muteMinutesLeft = 0L
+                            },
+                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp)
+                        ) { Text("Clear", fontSize = 12.sp, color = AccentGreen) }
+                    }
+                }
+            }
+
+            // ── Android 14+ Full-Screen Intent permission check ──
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE && !fullScreenAllowed) {
+                HorizontalDivider(color = White10)
+                SettingTile(
+                    title    = "Allow Full-Screen Calls",
+                    subtitle = "Required on Android 14+ so calls pop up over the lock screen",
+                    icon     = Icons.Default.Warning
+                ) {
+                    val intent = Intent(
+                        Settings.ACTION_MANAGE_APP_USE_FULL_SCREEN_INTENT,
+                        Uri.parse("package:${context.packageName}")
+                    ).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                    runCatching { context.startActivity(intent) }
+                    fullScreenAllowed = VoiceCallEnforcer.canUseFullScreenIntent(context)
+                }
+            }
+
+            HorizontalDivider(color = White10)
+
+            // ── Test Incoming Call trigger ──
+            Column(modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp)) {
+                Button(
+                    onClick = {
+                        testCallInFlight = true
+                        scope.launch {
+                            try {
+                                VoiceCallEnforcer.triggerTestCall(context)
+                            } finally {
+                                testCallInFlight = false
+                            }
+                        }
+                    },
+                    enabled  = !testCallInFlight,
+                    modifier = Modifier.fillMaxWidth(),
+                    colors   = ButtonDefaults.buttonColors(containerColor = AccentGreen)
+                ) {
+                    Icon(Icons.Default.Call, null, modifier = Modifier.size(18.dp),
+                        tint = androidx.compose.ui.graphics.Color.Black)
+                    Spacer(Modifier.width(8.dp))
+                    Text(
+                        if (testCallInFlight) "Pre-rendering audio…" else "Test Incoming Call",
+                        color = androidx.compose.ui.graphics.Color.Black,
+                        fontSize = 13.sp
+                    )
+                }
+            }
+        }
     }
 }
 

@@ -176,6 +176,8 @@ class ReminderService : Service() {
     }
 
     private suspend fun checkPendingTasks() {
+        // Avoid talking over AI Voice Enforcement calls or speaking aloud in DND/Silent mode.
+        if (VoiceCallEnforcer.isEnabled() || VoiceCallEnforcer.isQuietEnvironment(this)) return
         val tasks = PlanStore.getTodayTasksSnapshot()
         val pending = tasks.filter { it.state == TaskState.PENDING }
         if (pending.isNotEmpty()) {

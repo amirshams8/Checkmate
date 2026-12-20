@@ -70,7 +70,8 @@ object InterventionNotifier : InterventionNotificationGateway {
         task: StudyTask,
         lateMinutes: Int,
         now: Long
-    ): PromptDispatchResult = show(context, transactionId, task, lateMinutes, now)
+    ): PromptDispatchResult =
+        VoiceCallEnforcer.dispatchOrFallback(context, transactionId, task, lateMinutes, now)
 
     /**
      * Split out from [promptStudent] (the [InterventionNotificationGateway] entry point) so

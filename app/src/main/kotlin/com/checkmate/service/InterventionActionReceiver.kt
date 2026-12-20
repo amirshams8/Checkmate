@@ -46,6 +46,8 @@ class InterventionActionReceiver : BroadcastReceiver() {
         val appContext = context.applicationContext
 
         InterventionNotifier.cancel(appContext, transactionId)
+        VoiceCallEnforcer.cancelNotification(appContext, transactionId)
+        VoiceCallRedialReceiver.cancelRedial(appContext, transactionId)
 
         val pendingResult = goAsync()
         scope.launch {
