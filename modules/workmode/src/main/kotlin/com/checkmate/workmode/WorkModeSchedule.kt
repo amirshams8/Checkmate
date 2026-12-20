@@ -115,6 +115,13 @@ object WorkModeSchedule {
         // — leaves the 16:30-18:00 gap free before the usual window resumes.
         if (withinSpecialWindow()) return true
 
+        // Verified-QP PlanCompletionGate: while away from home (coaching/commute),
+        // the 15:15-18:00 free window stays open. Once at home (or returned home),
+        // the 16:30-18:00 gap stays locked until today's verified QP floor is cleared.
+        if (!FreeWindowLocation.isCurrentlyAway(cal) && PlanCompletionGate.isHoldingLockdown(cal)) {
+            return true
+        }
+
         return false
     }
 
@@ -134,10 +141,9 @@ object WorkModeSchedule {
     }
 
     /**
-     * True during the daily 16:30-18:00 free window (16:30 inclusive, 18:00 exclusive),
-     * every day. Purely clock-based: it ignores holidays, so it is the same window
-     * everywhere it is used. Used to exempt the daily screen-time lock
-     * ([ScreenTimeLock]) so it doesn't fire while the student is free.
+     * True during the daily free window (15:15-18:00 while away from home, or 16:30-18:00
+     * at home once [PlanCompletionGate] is satisfied). Used to exempt the daily screen-time
+     * lock ([ScreenTimeLock]) so it doesn't fire while the student is legitimately free.
      * Uses the trusted clock, same as [isWithinScheduledWindow].
      */
     fun isInFreeWindow(
@@ -145,11 +151,14 @@ object WorkModeSchedule {
     ): Boolean {
         val hour = cal.get(Calendar.HOUR_OF_DAY)
         val minute = cal.get(Calendar.MINUTE)
-        val endH = specialEndHour(cal)
-        val endM = specialEndMinute(cal)
+        val away = FreeWindowLocation.isCurrentlyAway(cal)
+        val endH = if (away) FreeWindowLocation.AWAY_END_HOUR else SPECIAL_END_HOUR
+        val endM = if (away) FreeWindowLocation.AWAY_END_MINUTE else SPECIAL_END_MINUTE
         val afterFreeStart = hour > endH ||
             (hour == endH && minute >= endM)
-        return afterFreeStart && hour < START_HOUR
+        if (!afterFreeStart || hour >= START_HOUR) return false
+        if (!away && !HolidaySchedule.isHoliday(cal) && PlanCompletionGate.isHoldingLockdown(cal)) return false
+        return true
     }
 
     /**

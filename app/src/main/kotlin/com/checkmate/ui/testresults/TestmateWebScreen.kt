@@ -51,6 +51,7 @@ import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.navigation.NavController
 import com.checkmate.core.CheckmatePrefs
+import com.checkmate.service.PlanEnforcerEvaluator
 import com.checkmate.testmate.TestmateApi
 import com.checkmate.ui.theme.*
 import org.json.JSONArray
@@ -333,6 +334,7 @@ fun TestmateWebScreen(
                                         url?.takeIf { it.isNotBlank() }?.let {
                                             activeTab.url = it
                                             recordVisit(it, pageTitle)
+                                            PlanEnforcerEvaluator.onTestmateUrlVisited(ctx.applicationContext, it)
                                         }
                                         // P0c: pages that build downloadable reports client-side
                                         // (Testmate's "Copy report for LLM" / "Download .md" buttons)
@@ -364,6 +366,10 @@ fun TestmateWebScreen(
 
                                     override fun doUpdateVisitedHistory(view: WebView, url: String?, isReload: Boolean) {
                                         activeTab.canGoBack = view.canGoBack()
+                                        url?.takeIf { it.isNotBlank() }?.let {
+                                            activeTab.url = it
+                                            PlanEnforcerEvaluator.onTestmateUrlVisited(ctx.applicationContext, it)
+                                        }
                                     }
                                 }
                                 setDownloadListener { url, userAgent, contentDisposition, mimeType, _ ->

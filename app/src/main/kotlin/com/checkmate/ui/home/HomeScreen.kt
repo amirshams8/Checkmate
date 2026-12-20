@@ -124,6 +124,17 @@ fun HomeScreen(navController: NavController, vm: HomeViewModel) {
                 )
             }
             item { DayProgressBar(completed = state.completedToday, total = state.tasks.size) }
+            if (state.qpGateLabel.isNotBlank()) {
+                item {
+                    QpGateStatusChip(
+                        label     = state.qpGateLabel,
+                        holding   = state.qpGateHolding,
+                        away      = state.qpGateAway,
+                        syncing   = state.qpGateSyncing,
+                        onRefresh = { vm.refreshQpGate(context) }
+                    )
+                }
+            }
             if (state.psycheMessage.isNotBlank()) {
                 item { PsycheMessageCard(message = state.psycheMessage) }
             }
@@ -240,6 +251,71 @@ fun HomeScreen(navController: NavController, vm: HomeViewModel) {
             task     = task,
             onSelect = { status -> vm.confirmCompletion(context, task, status) }
         )
+    }
+}
+
+// ── Verified-QP PlanCompletionGate compact status chip ───────────────────────
+
+@Composable
+private fun QpGateStatusChip(
+    label:     String,
+    holding:   Boolean,
+    away:      Boolean,
+    syncing:   Boolean,
+    onRefresh: () -> Unit
+) {
+    val accent = when {
+        away    -> AccentBlue
+        holding -> AccentAmber
+        else    -> AccentGreen
+    }
+    val icon = when {
+        away    -> Icons.Default.LocationOn
+        holding -> Icons.Default.Lock
+        else    -> Icons.Default.CheckCircle
+    }
+
+    Surface(
+        modifier = Modifier.fillMaxWidth().clickable(enabled = !syncing) { onRefresh() },
+        shape    = RoundedCornerShape(10.dp),
+        color    = accent.copy(alpha = 0.10f),
+        border   = BorderStroke(1.dp, accent.copy(alpha = 0.40f))
+    ) {
+        Row(
+            modifier              = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 12.dp, vertical = 8.dp),
+            verticalAlignment     = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            Icon(
+                imageVector        = icon,
+                contentDescription = null,
+                tint               = accent,
+                modifier           = Modifier.size(15.dp)
+            )
+            Text(
+                text       = label,
+                fontSize   = 12.sp,
+                fontWeight = FontWeight.SemiBold,
+                color      = White90,
+                modifier   = Modifier.weight(1f)
+            )
+            if (syncing) {
+                CircularProgressIndicator(
+                    modifier    = Modifier.size(14.dp),
+                    strokeWidth = 2.dp,
+                    color       = accent
+                )
+            } else {
+                Icon(
+                    imageVector        = Icons.Default.Refresh,
+                    contentDescription = "Refresh QP Gate",
+                    tint               = White60,
+                    modifier           = Modifier.size(15.dp)
+                )
+            }
+        }
     }
 }
 

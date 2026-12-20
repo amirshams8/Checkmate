@@ -24,10 +24,13 @@ import com.checkmate.service.AttentionCycleService
 import com.checkmate.service.FloatingAttentionService
 import com.checkmate.service.GapTaskManager
 import com.checkmate.service.GuardianNotifier
+import com.checkmate.service.PlanEnforcerEvaluator
 import com.checkmate.service.ProactiveMentor
 import com.checkmate.service.QbankDailyTaskManager
 import com.checkmate.service.ScreenCaptureManager
 import com.checkmate.service.TaskSyncManager
+import com.checkmate.workmode.FreeWindowLocation
+import com.checkmate.workmode.PlanCompletionGate
 import com.checkmate.workmode.WorkModeManager
 import kotlinx.coroutines.flow.*
 import kotlinx.coroutines.launch
@@ -70,7 +73,12 @@ data class HomeState(
     // BUGFIX (repair tasks not generating every day): true only while a manual
     // "Check for repair task" tap (HomeHeader's force-check icon) is in flight — see
     // [forceCheckGapTask]. Mirrors [syncing]'s own brief-spinner pattern.
-    val checkingGapTask:     Boolean        = false
+    val checkingGapTask:     Boolean        = false,
+    // Verified-QP PlanCompletionGate status chip on HomeScreen.
+    val qpGateLabel:         String         = "",
+    val qpGateHolding:       Boolean        = false,
+    val qpGateAway:          Boolean        = false,
+    val qpGateSyncing:       Boolean        = false
 )
 
 class HomeViewModel : ViewModel() {
@@ -89,6 +97,7 @@ class HomeViewModel : ViewModel() {
         loadTodayPlan(); loadStreak(); loadPsycheMessage(); loadGapTaskSession()
         loadRetentionSessions()
         loadQbankSessions()
+        loadQpGate()
         pullSync()
     }
 
@@ -247,6 +256,47 @@ class HomeViewModel : ViewModel() {
                     .mapNotNull { session -> session.taskId?.let { it to session.sessionId } }
                     .toMap()
                 _state.update { it.copy(activeQbankSessions = sessions) }
+            }
+        }
+    }
+
+    private fun snapshotQpGate() {
+        val gateState = PlanCompletionGate.currentState()
+        val today = PlanCompletionGate.dayKey()
+        val away = FreeWindowLocation.isCurrentlyAway()
+        val holding = !away && PlanCompletionGate.isHoldingLockdown()
+        val label = if (away) {
+            "QP Gate: Away exemption (15:15–18:00)"
+        } else {
+            PlanCompletionGate.formatStatusChip(gateState, today)
+        }
+        _state.update { it.copy(
+            qpGateLabel   = label,
+            qpGateHolding = holding,
+            qpGateAway    = away
+        )}
+    }
+
+    private fun loadQpGate() {
+        viewModelScope.launch {
+            PlanCompletionGate.version.collect {
+                snapshotQpGate()
+            }
+        }
+    }
+
+    fun refreshQpGate(context: Context) {
+        if (_state.value.qpGateSyncing) return
+        _state.update { it.copy(qpGateSyncing = true) }
+        viewModelScope.launch {
+            try {
+                FreeWindowLocation.refreshIfDue(context.applicationContext, force = true)
+                PlanEnforcerEvaluator.evaluate(context.applicationContext, force = true)
+            } catch (e: Exception) {
+                DebugTrail.e("HomeViewModel", "refreshQpGate failed", e)
+            } finally {
+                snapshotQpGate()
+                _state.update { it.copy(qpGateSyncing = false) }
             }
         }
     }

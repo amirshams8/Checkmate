@@ -10,7 +10,9 @@ import androidx.core.app.NotificationCompat
 import com.checkmate.core.tts.CheckmateTTS
 import com.checkmate.planner.PlanStore
 import com.checkmate.planner.model.TaskState
+import com.checkmate.workmode.FreeWindowLocation
 import com.checkmate.workmode.UninstallGuard
+import com.checkmate.workmode.WorkModeManager
 import kotlinx.coroutines.*
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -129,12 +131,31 @@ class ReminderService : Service() {
                 // evidence — same every-cycle (not once/day) cadence as the gap-repair poll
                 // above, for the same reason (the student can submit at any time).
                 step("RetentionCheckManager.evidencePoll") { RetentionCheckManager.evidencePollIfNeeded(applicationContext) }
+                // Verified-QP PlanCompletionGate sync: fetches Testmate server truth and
+                // reconciles WorkMode/ScreenTimeLock for the 16:30-18:00 free-window gate.
+                step("PlanEnforcerEvaluator.evaluate") { PlanEnforcerEvaluator.evaluate(applicationContext) }
                 // Mentor v2 (spec 3.5): best-effort remote-override poll — see OVERRIDE_URL note.
                 step("pollRemoteOverride") { pollRemoteOverride() }
                 // Watchdog health: self-repair, else alert the guardian (throttled to once per 6h).
                 step("watchdogCheck") { WatchdogMonitor.check(applicationContext) }
                 DebugTrail.d(TAG, "cycle END — sleeping 15 min")
                 delay(15 * 60 * 1000L) // check every 15 min
+            }
+        }
+        // Live return-home geofence loop: polls FreeWindowLocation every 5 min (no-op outside
+        // 15:00-18:00 or once returned home) so arriving home re-engages PlanCompletionGate
+        // promptly even while the screen is idle and accessibility events aren't firing.
+        scope.launch {
+            while (isActive) {
+                try {
+                    FreeWindowLocation.refreshIfDue(applicationContext)
+                    WorkModeManager.evaluateSchedule(applicationContext)
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    DebugTrail.e(TAG, "geofence tick failed: ${e.message}", e)
+                }
+                delay(5 * 60 * 1000L)
             }
         }
     }
