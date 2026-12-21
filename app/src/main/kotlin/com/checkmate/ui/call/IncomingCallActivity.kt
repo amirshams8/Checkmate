@@ -736,14 +736,14 @@ class IncomingCallActivity : Activity() {
                 setPadding(0, 0, 0, dp(3))
             }
             metaRow.addView(TextView(this).apply {
-                text = "${persona.displayName.substringBefore(' ')} • $emotion"
+                this.text = "${persona.displayName.substringBefore(' ')} • $emotion"
                 textSize = 10.5f
                 typeface = Typeface.DEFAULT_BOLD
                 setTextColor(Color.parseColor(personaAccent))
             })
             if (!audioFilePath.isNullOrBlank() && File(audioFilePath).exists()) {
                 metaRow.addView(TextView(this).apply {
-                    text = "  • Tap to replay"
+                    this.text = "  • Tap to replay"
                     textSize = 10f
                     setTextColor(Color.parseColor("#FF8E95A5"))
                 })
