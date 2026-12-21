@@ -16,9 +16,23 @@ import com.checkmate.core.CheckmatePrefs
 import com.checkmate.core.llm.LlmGateway
 import com.checkmate.core.stopwatch.NotificationPermissionHelper
 import com.checkmate.planner.PlanStore
+import com.checkmate.planner.intervention.ActionExecutor
+import com.checkmate.planner.intervention.ConversationalOutcome
+import com.checkmate.planner.intervention.EscrowExtendResult
+import com.checkmate.planner.intervention.ExecutionOutcome
+import com.checkmate.planner.intervention.InterventionDatabase
+import com.checkmate.planner.intervention.InterventionDecisionMaker
+import com.checkmate.planner.intervention.InterventionFallback
+import com.checkmate.planner.intervention.LlmIntentParser
+import com.checkmate.planner.intervention.OutcomeLedgerWriter
+import com.checkmate.planner.intervention.PermittedAction
+import com.checkmate.planner.intervention.PlanStoreTaskMutator
 import com.checkmate.planner.intervention.PromptDispatchResult
+import com.checkmate.planner.intervention.TaskEscrow
 import com.checkmate.planner.model.StudyTask
 import com.checkmate.planner.model.TaskState
+import com.checkmate.psyche.intervention.ContextBuilder
+import com.checkmate.psyche.intervention.InterventionContext
 import com.checkmate.ui.call.IncomingCallActivity
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -28,6 +42,7 @@ import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
+import org.json.JSONException
 import org.json.JSONObject
 import java.io.File
 import java.time.LocalDate
@@ -39,25 +54,57 @@ enum class VoicePersona(
     val id: String,
     val displayName: String,
     val avatarInitial: String,
+    val emotions: List<String>,
     val stylePrompt: String
 ) {
     MARIN(
         id = "marin",
         displayName = "Marin Kitagawa",
         avatarInitial = "M",
-        stylePrompt = "You are Marin Kitagawa acting as Amir's energetic, teasing, hyper-observant NEET study accountability partner. Keep it natural, spoken, punchy (2-3 short sentences max, under 35 words). No markdown, no emojis, no stage directions."
+        emotions = listOf("smug", "angry", "pout", "flustered", "hyped", "warm", "neutral"),
+        stylePrompt = "You are Marin Kitagawa acting as Amir's energetic, teasing, hyper-observant NEET study accountability partner. Keep it natural, spoken, punchy (1-3 short sentences max, under 35 words). No markdown, no emojis, no stage directions."
     ),
     HINATA(
         id = "hinata",
         displayName = "Hinata Hyuga",
         avatarInitial = "H",
-        stylePrompt = "You are Hinata Hyuga acting as Amir's gentle, caring, quietly firm NEET study accountability partner. Keep it natural, spoken, concise (2-3 short sentences max, under 35 words). No markdown, no emojis, no stage directions."
+        emotions = listOf("warm", "firm", "fierce", "shy", "sassy", "disappointed", "neutral"),
+        stylePrompt = "You are Hinata Hyuga acting as Amir's gentle, caring, quietly firm NEET study accountability partner. Keep it natural, spoken, concise (1-3 short sentences max, under 35 words). No markdown, no emojis, no stage directions."
     );
 
     companion object {
         fun fromId(id: String?): VoicePersona =
             entries.firstOrNull { it.id.equals(id, ignoreCase = true) } ?: MARIN
     }
+}
+
+data class CallChatMessage(
+    val role: String,
+    val content: String,
+    val emotion: String? = null
+)
+
+sealed class CallTurnResult {
+    data class Reply(
+        val speech: String,
+        val emotion: String,
+        val audioPath: String?,
+        val isRejected: Boolean = false
+    ) : CallTurnResult()
+
+    data class Decided(
+        val speech: String,
+        val emotion: String,
+        val audioPath: String?,
+        val executionOutcome: ExecutionOutcome,
+        val resolutionLabel: String
+    ) : CallTurnResult()
+
+    data class ErrorFallback(
+        val speech: String,
+        val emotion: String,
+        val audioPath: String?
+    ) : CallTurnResult()
 }
 
 /**
@@ -67,10 +114,15 @@ enum class VoicePersona(
  *    If any quiet condition is active, falls back cleanly to standard [InterventionNotifier.show]
  *    and cancels pending redials.
  * 2. Pre-Render Pipeline — gathers real-time task/distraction context, generates a short
- *    tier-calibrated spoken line via [LlmGateway], and synthesizes it via the local Termux
- *    voice-clone bridge (ports 8894 / 8892) into a cached .wav file BEFORE ringing
- *    so Answer playback has 0 ms start latency.
- * 3. Full-Screen Call Dispatch — posts a CATEGORY_CALL high-priority notification with
+ *    tier-calibrated spoken line + emotion tag via [LlmGateway], and synthesizes it via the
+ *    local Termux sherpa-onnx ZipVoice server (127.0.0.1:8894/tts) into a cached .wav file
+ *    BEFORE ringing so Answer playback has 0 ms start latency.
+ * 3. Two-Way Negotiation Pipeline — reuses the exact Step 10/11/12 enforcement chat backend
+ *    from [com.checkmate.ui.negotiation.NegotiationViewModel]: [ContextBuilder],
+ *    [InterventionFallback.attemptLlm], [LlmIntentParser], [InterventionDecisionMaker.attemptConversationalTurn],
+ *    [InterventionSideEffects], and [TaskEscrow]. Each spoken reply picks a matching single-clip
+ *    emotion reference so prosody tracks the conversation.
+ * 4. Full-Screen Call Dispatch — posts a CATEGORY_CALL high-priority notification with
  *    [NotificationCompat.Builder.setFullScreenIntent] targeting [IncomingCallActivity].
  */
 object VoiceCallEnforcer {
@@ -87,7 +139,16 @@ object VoiceCallEnforcer {
 
     private const val LOCAL_LOOPBACK_HOST = "127.0.0.1"
     private const val LOCAL_SHERPA_PORT = 8894
-    private const val LOCAL_ELEVEN_PORT = 8892
+
+    // Single-clip ZipVoice synthesis takes ~6-8s on-device (ref_best ~9-12s).
+    // Previous 5s readTimeout cut off completed WAV responses with BrokenPipeError.
+    private const val TTS_CONNECT_TIMEOUT_SEC = 5L
+    private const val TTS_READ_TIMEOUT_SEC = 25L
+    private const val TTS_WRITE_TIMEOUT_SEC = 5L
+
+    // Longer LLM budgets accommodate VibeBuild / claude-fable-5 extended thinking.
+    private const val OPENING_LLM_TIMEOUT_MILLIS = 18_000L
+    private const val CONVERSATION_LLM_TIMEOUT_MILLIS = 20_000L
 
     const val EXTRA_TRANSACTION_ID = "vc_transaction_id"
     const val EXTRA_TASK_ID = "vc_task_id"
@@ -97,13 +158,14 @@ object VoiceCallEnforcer {
     const val EXTRA_TIER = "vc_tier"
     const val EXTRA_PERSONA_ID = "vc_persona_id"
     const val EXTRA_SPOKEN_TEXT = "vc_spoken_text"
+    const val EXTRA_EMOTION = "vc_emotion"
     const val EXTRA_AUDIO_PATH = "vc_audio_path"
     const val EXTRA_IS_TEST = "vc_is_test"
 
     private val ttsClient = OkHttpClient.Builder()
-        .connectTimeout(3, TimeUnit.SECONDS)
-        .readTimeout(5, TimeUnit.SECONDS)
-        .writeTimeout(3, TimeUnit.SECONDS)
+        .connectTimeout(TTS_CONNECT_TIMEOUT_SEC, TimeUnit.SECONDS)
+        .readTimeout(TTS_READ_TIMEOUT_SEC, TimeUnit.SECONDS)
+        .writeTimeout(TTS_WRITE_TIMEOUT_SEC, TimeUnit.SECONDS)
         .build()
 
     fun isEnabled(): Boolean = CheckmatePrefs.getBoolean(PREF_VOICE_CALLS_ENABLED, true)
@@ -169,6 +231,19 @@ object VoiceCallEnforcer {
         return true
     }
 
+    fun defaultEmotionFor(persona: VoicePersona, tier: Int): String = when (persona) {
+        VoicePersona.MARIN -> when {
+            tier >= 3 -> "angry"
+            tier == 2 -> "pout"
+            else -> "smug"
+        }
+        VoicePersona.HINATA -> when {
+            tier >= 3 -> "fierce"
+            tier == 2 -> "firm"
+            else -> "warm"
+        }
+    }
+
     suspend fun dispatchOrFallback(
         context: Context,
         transactionId: String,
@@ -189,11 +264,18 @@ object VoiceCallEnforcer {
         val persona = getPersona()
         val tier = (tierOverride ?: defaultTierFor(lateMinutes)).coerceIn(1, 3)
         val topApp = detectTopAppSinceScheduledStart(context, task)
-        val spokenLine = generateSpokenLine(persona, task, lateMinutes, topApp, tier)
+        val (spokenLine, emotion) = generateSpokenLine(persona, task, lateMinutes, topApp, tier)
         recordRecentNudge(spokenLine)
 
         // Pre-render audio to disk before ringing so Answer has 0ms start latency.
-        val audioFile = synthesizeToCache(context, spokenLine, persona, transactionId)
+        val audioFile = synthesizeToCache(
+            context = context,
+            text = spokenLine,
+            persona = persona,
+            transactionId = transactionId,
+            emotion = emotion,
+            turnTag = "_t0"
+        )
 
         postIncomingCallNotification(
             context = context,
@@ -205,18 +287,27 @@ object VoiceCallEnforcer {
             tier = tier,
             persona = persona,
             spokenText = spokenLine,
+            emotion = emotion,
             audioPath = audioFile?.absolutePath,
             isTest = false
         )
         return PromptDispatchResult.SHOWN
     }
 
-    /** Fires a one-shot simulated incoming call from Settings to verify UI + pre-rendered audio. */
+    /** Fires a one-shot simulated incoming call from Settings to verify UI + pre-rendered audio + two-way chat. */
     suspend fun triggerTestCall(context: Context) {
         val persona = getPersona()
         val txId = "test_${System.currentTimeMillis()}"
+        val emotion = defaultEmotionFor(persona, tier = 1)
         val sampleText = fallbackLine(persona, "Physics", "Gravitation PYQs", 15, null, tier = 1)
-        val audioFile = synthesizeToCache(context, sampleText, persona, txId)
+        val audioFile = synthesizeToCache(
+            context = context,
+            text = sampleText,
+            persona = persona,
+            transactionId = txId,
+            emotion = emotion,
+            turnTag = "_t0"
+        )
 
         val intent = buildCallActivityIntent(
             context = context,
@@ -228,6 +319,7 @@ object VoiceCallEnforcer {
             tier = 1,
             persona = persona,
             spokenText = sampleText,
+            emotion = emotion,
             audioPath = audioFile?.absolutePath,
             isTest = true
         )
@@ -236,8 +328,263 @@ object VoiceCallEnforcer {
         }
     }
 
+    /** Best-effort lookup of task + 7-day behavioral context, matching NegotiationViewModel.init(). */
+    suspend fun loadCallContext(taskId: String, lateMinutes: Int): Pair<StudyTask?, InterventionContext?> =
+        withContext(Dispatchers.IO) {
+            val task = if (taskId.isNotBlank()) {
+                PlanStore.todayTasks.value.find { it.id == taskId }
+            } else {
+                null
+            }
+            val ctx = task?.let {
+                runCatching { ContextBuilder.build(it, lateMinutes) }.getOrNull()
+            }
+            task to ctx
+        }
+
+    /**
+     * Handles one typed or voice-transcribed turn during an answered call.
+     * Reuses the exact late-task enforcement chat pipeline from NegotiationViewModel:
+     * Attempt LLM -> parse closed-schema JSON intent + optional emotion ->
+     * PolicyValidator -> ActionExecutor -> InterventionSideEffects (for real calls).
+     */
+    suspend fun processCallTurn(
+        context: Context,
+        transactionId: String,
+        task: StudyTask?,
+        subject: String,
+        topic: String,
+        lateMinutes: Int,
+        tier: Int,
+        persona: VoicePersona,
+        ctx: InterventionContext?,
+        history: List<CallChatMessage>,
+        turnIndex: Int,
+        isTest: Boolean
+    ): CallTurnResult {
+        val fallbackEmotion = defaultEmotionFor(persona, tier)
+        val systemPrompt = buildNegotiationSystemPrompt(
+            persona = persona,
+            task = task,
+            subject = subject,
+            topic = topic,
+            lateMinutes = lateMinutes,
+            tier = tier,
+            ctx = ctx
+        )
+        val historyText = buildCallHistoryText(history)
+        val raw = InterventionFallback.attemptLlm(
+            prompt = historyText,
+            systemPrompt = systemPrompt,
+            timeoutMillis = CONVERSATION_LLM_TIMEOUT_MILLIS
+        )
+
+        if (raw == null) {
+            val line = when (persona) {
+                VoicePersona.MARIN -> "Ugh, my brain lagged out for a sec. You can hit Starting Now, Snooze, or try saying that again."
+                VoicePersona.HINATA -> "I'm having trouble connecting right now. The plan still stands — you can tap Starting Now, Snooze, or try again."
+            }
+            val audio = synthesizeToCache(context, line, persona, transactionId, fallbackEmotion, "_t$turnIndex")
+            return CallTurnResult.ErrorFallback(line, fallbackEmotion, audio?.absolutePath)
+        }
+
+        val emotion = extractEmotion(raw, fallbackEmotion, persona)
+
+        // Test call: run real LLM + intent parsing + emotion TTS without mutating Room/PlanStore.
+        if (isTest || transactionId.isBlank() || task == null) {
+            val parsed = LlmIntentParser.parse(raw, fallbackTaskId = task?.id ?: "test_task")
+            if (parsed == null) {
+                val plain = raw.trim().removeSurrounding("\"").take(220)
+                    .takeIf { it.isNotBlank() && !it.startsWith("{") }
+                    ?: when (persona) {
+                        VoicePersona.MARIN -> "Wait, say that one more time? I didn't quite catch what you meant."
+                        VoicePersona.HINATA -> "Sorry, I didn't quite catch that — could you rephrase?"
+                    }
+                val audio = synthesizeToCache(context, plain, persona, transactionId, emotion, "_t$turnIndex")
+                return CallTurnResult.Reply(plain, emotion, audio?.absolutePath)
+            }
+            val audio = synthesizeToCache(context, parsed.speech, persona, transactionId, emotion, "_t$turnIndex")
+            return CallTurnResult.Reply(parsed.speech, emotion, audio?.absolutePath)
+        }
+
+        val (_, decisionMaker) = buildEscrowAndDecisionMaker(context)
+        return when (val outcome = decisionMaker.attemptConversationalTurn(transactionId, task, raw)) {
+            ConversationalOutcome.LlmUnavailable -> {
+                val line = when (persona) {
+                    VoicePersona.MARIN -> "Can't reach the model right now, so the plan stands. Hit Starting Now, Snooze, or try again."
+                    VoicePersona.HINATA -> "I'm having trouble reaching the mentor model right now. Use Starting Now, Snooze, or try again."
+                }
+                val audio = synthesizeToCache(context, line, persona, transactionId, fallbackEmotion, "_t$turnIndex")
+                CallTurnResult.ErrorFallback(line, fallbackEmotion, audio?.absolutePath)
+            }
+
+            ConversationalOutcome.UnparseableResponse -> {
+                val line = when (persona) {
+                    VoicePersona.MARIN -> "Wait, I didn't catch that — say it a different way?"
+                    VoicePersona.HINATA -> "Sorry, I didn't quite catch that — could you say it a different way?"
+                }
+                val audio = synthesizeToCache(context, line, persona, transactionId, emotion, "_t$turnIndex")
+                CallTurnResult.ErrorFallback(line, emotion, audio?.absolutePath)
+            }
+
+            is ConversationalOutcome.Continue -> {
+                val audio = synthesizeToCache(context, outcome.speech, persona, transactionId, emotion, "_t$turnIndex")
+                CallTurnResult.Reply(outcome.speech, emotion, audio?.absolutePath, isRejected = false)
+            }
+
+            is ConversationalOutcome.Rejected -> {
+                val rejEmotion = if (persona == VoicePersona.MARIN) "pout" else "firm"
+                val audio = synthesizeToCache(context, outcome.speech, persona, transactionId, rejEmotion, "_t$turnIndex")
+                CallTurnResult.Reply(outcome.speech, rejEmotion, audio?.absolutePath, isRejected = true)
+            }
+
+            is ConversationalOutcome.Decided -> {
+                InterventionNotifier.cancel(context.applicationContext, transactionId)
+                cancelNotification(context.applicationContext, transactionId)
+                VoiceCallRedialReceiver.cancelRedial(context.applicationContext, transactionId)
+                InterventionSideEffects.handle(context, task, transactionId, outcome.executionOutcome)
+                val audio = synthesizeToCache(context, outcome.speech, persona, transactionId, emotion, "_t$turnIndex")
+                CallTurnResult.Decided(
+                    speech = outcome.speech,
+                    emotion = emotion,
+                    audioPath = audio?.absolutePath,
+                    executionOutcome = outcome.executionOutcome,
+                    resolutionLabel = resolutionLabelFor(outcome.executionOutcome)
+                )
+            }
+        }
+    }
+
+    /** Same TaskEscrow.extend() + re-notify alarm as NegotiationViewModel.onSnooze(). */
+    suspend fun snoozeFromCall(
+        context: Context,
+        transactionId: String,
+        taskId: String,
+        lateMinutes: Int
+    ) {
+        val db = InterventionDatabase.getInstance(context)
+        val dao = db.interventionTransactionDao()
+        val ledgerWriter = OutcomeLedgerWriter(db.outcomeLedgerDao())
+        val escrow = TaskEscrow(dao, ledgerWriter)
+        val result = escrow.extend(transactionId, InterventionNotifier.SNOOZE_MILLIS)
+        if (result is EscrowExtendResult.Extended) {
+            InterventionSnoozeAlarmReceiver.scheduleRenotify(
+                context.applicationContext, transactionId, taskId, lateMinutes
+            )
+        }
+        InterventionNotifier.cancel(context.applicationContext, transactionId)
+        cancelNotification(context.applicationContext, transactionId)
+        VoiceCallRedialReceiver.cancelRedial(context.applicationContext, transactionId)
+    }
+
+    /** Same TaskEscrow.abort() as NegotiationViewModel.onDismiss(). */
+    suspend fun dismissFromCall(context: Context, transactionId: String) {
+        val db = InterventionDatabase.getInstance(context)
+        val dao = db.interventionTransactionDao()
+        val ledgerWriter = OutcomeLedgerWriter(db.outcomeLedgerDao())
+        val escrow = TaskEscrow(dao, ledgerWriter)
+        escrow.abort(transactionId, reason = "Dismissed from voice call screen")
+        InterventionNotifier.cancel(context.applicationContext, transactionId)
+        cancelNotification(context.applicationContext, transactionId)
+        VoiceCallRedialReceiver.cancelRedial(context.applicationContext, transactionId)
+    }
+
     fun cancelNotification(context: Context, transactionId: String) {
         NotificationManagerCompat.from(context).cancel(callNotificationId(transactionId))
+    }
+
+    private fun buildEscrowAndDecisionMaker(context: Context): Pair<TaskEscrow, InterventionDecisionMaker> {
+        val db = InterventionDatabase.getInstance(context)
+        val dao = db.interventionTransactionDao()
+        val ledgerWriter = OutcomeLedgerWriter(db.outcomeLedgerDao())
+        val escrow = TaskEscrow(dao, ledgerWriter)
+        val executor = ActionExecutor(dao, escrow, PlanStoreTaskMutator())
+        return escrow to InterventionDecisionMaker(escrow, executor)
+    }
+
+    private fun buildCallHistoryText(messages: List<CallChatMessage>): String {
+        val msgs = messages.takeLast(12)
+        return msgs.joinToString("\n") { m ->
+            if (m.role == "user") "Student: ${m.content}" else "Mentor: ${m.content}"
+        }
+    }
+
+    private fun buildNegotiationSystemPrompt(
+        persona: VoicePersona,
+        task: StudyTask?,
+        subject: String,
+        topic: String,
+        lateMinutes: Int,
+        tier: Int,
+        ctx: InterventionContext?
+    ): String = buildString {
+        appendLine(persona.stylePrompt)
+        appendLine("You are on a live voice call negotiating with Amir about $subject — $topic")
+        if (task != null) {
+            appendLine("(current planned duration: ${task.durationMinutes} minutes, overdue by $lateMinutes minutes, escalation tier $tier/3).")
+        } else {
+            appendLine("(overdue by $lateMinutes minutes, escalation tier $tier/3).")
+        }
+        appendLine()
+        appendLine("Respond with ONLY a single JSON object — no markdown code fences, no text before or after it —")
+        appendLine("in exactly this shape:")
+        appendLine("""{"speech": "...", "emotion": "${persona.emotions.first()}", "intentType": "...", "targetTaskId": "${task?.id ?: "test_task"}", "parameters": {}}""")
+        appendLine()
+        appendLine("\"speech\" is what you say out loud: stay strictly in character, direct, spoken, brief (1-3 short sentences).")
+        appendLine("Never claim you've already changed the plan in \"speech\" — describe what you're recommending.")
+        appendLine("A separate policy layer decides what's actually permitted (e.g. breaks max 30 min).")
+        appendLine()
+        appendLine("\"emotion\" must be exactly one of: ${persona.emotions.joinToString(", ")}")
+        appendLine()
+        appendLine("\"intentType\" must be exactly one of:")
+        appendLine("  START_TASK            student is ready to begin right now")
+        appendLine("  REDUCE_DURATION       wants a shorter session — parameters: {\"newDurationMinutes\": \"<int>\"}")
+        appendLine("  RESCHEDULE_TASK       wants to move the start time — parameters: {\"newScheduledStartTime\": \"HH:mm\"}")
+        appendLine("  TAKE_SHORT_BREAK      needs a short break first — parameters: {\"minutes\": \"<int, 30 max>\"}")
+        appendLine("  KEEP_PLAN             no change needed, the plan as scheduled stands")
+        appendLine("  REQUEST_CLARIFICATION you need more information before recommending anything")
+        appendLine("  NO_ACTION             just talking/acknowledging, nothing to decide yet")
+        appendLine("  REQUEST_GUARDIAN      this needs a real person (guardian), not you")
+        appendLine()
+        appendLine("Omit \"parameters\" (or leave it {}) for any intentType that doesn't list one above.")
+        if (ctx != null) {
+            appendLine()
+            appendLine(ctx.toPromptText())
+        }
+    }.trim()
+
+    private fun extractEmotion(raw: String, fallbackEmotion: String, persona: VoicePersona): String {
+        val obj = try {
+            JSONObject(stripCodeFence(raw))
+        } catch (_: JSONException) {
+            return fallbackEmotion
+        }
+        val candidate = obj.optString("emotion", "").trim().lowercase()
+        if (candidate.isBlank()) return fallbackEmotion
+        return persona.emotions.firstOrNull { it.equals(candidate, ignoreCase = true) }
+            ?: persona.emotions.firstOrNull { candidate.contains(it) || it.contains(candidate) }
+            ?: fallbackEmotion
+    }
+
+    private fun stripCodeFence(raw: String): String {
+        val trimmed = raw.trim()
+        if (!trimmed.startsWith("```")) return trimmed
+        return trimmed
+            .removePrefix("```json").removePrefix("```JSON").removePrefix("```")
+            .removeSuffix("```")
+            .trim()
+    }
+
+    private fun resolutionLabelFor(outcome: ExecutionOutcome): String = when (outcome) {
+        is ExecutionOutcome.Applied ->
+            if (outcome.action is PermittedAction.StartTask) "✓ Started — closing…" else "✓ Plan updated — closing…"
+        is ExecutionOutcome.NoOpAlreadyApplied ->
+            if (outcome.action is PermittedAction.StartTask) "✓ Started — closing…" else "✓ Plan updated — closing…"
+        is ExecutionOutcome.NotApplicable -> "✓ Updated — closing…"
+        ExecutionOutcome.RequiresGuardianEscalation -> "✓ Guardian notified — closing…"
+        is ExecutionOutcome.Failed -> "Could not update plan — closing…"
+        ExecutionOutcome.TransactionAlreadyResolved,
+        ExecutionOutcome.TransactionNotFound -> "This prompt was already handled — closing…"
     }
 
     private fun defaultTierFor(lateMinutes: Int): Int = when {
@@ -252,7 +599,8 @@ object VoiceCallEnforcer {
         lateMinutes: Int,
         topApp: String?,
         tier: Int
-    ): String {
+    ): Pair<String, String> {
+        val fallbackEmo = defaultEmotionFor(persona, tier)
         val tasks = PlanStore.todayTasks.value
         val doneCount = tasks.count { it.state == TaskState.DONE }
         val pendingCount = tasks.count { it.state == TaskState.PENDING }
@@ -274,18 +622,28 @@ object VoiceCallEnforcer {
             if (recent.isNotEmpty()) {
                 appendLine("- Do NOT repeat these recent lines: ${recent.joinToString(" | ")}")
             }
-            appendLine("Respond with ONLY the spoken dialogue line.")
+            appendLine("Respond with ONLY JSON: {\"speech\": \"...\", \"emotion\": \"<one of: ${persona.emotions.joinToString(", ")}>\"}")
         }
 
-        val llmReply = withTimeoutOrNull(8_000L) {
+        val llmReply = withTimeoutOrNull(OPENING_LLM_TIMEOUT_MILLIS) {
             LlmGateway.complete(userPrompt, persona.stylePrompt)
-        }?.trim()?.removeSurrounding("\"")
+        }?.trim()
 
-        return if (!llmReply.isNullOrBlank()) {
-            llmReply
-        } else {
-            fallbackLine(persona, task.subject, task.topic, lateMinutes, topApp, tier)
+        if (!llmReply.isNullOrBlank()) {
+            val cleaned = stripCodeFence(llmReply)
+            try {
+                val obj = JSONObject(cleaned)
+                val speech = obj.optString("speech", "").trim()
+                if (speech.isNotBlank()) {
+                    val emo = extractEmotion(cleaned, fallbackEmo, persona)
+                    return speech to emo
+                }
+            } catch (_: JSONException) {
+                val plain = cleaned.removeSurrounding("\"")
+                if (plain.isNotBlank()) return plain to fallbackEmo
+            }
         }
+        return fallbackLine(persona, task.subject, task.topic, lateMinutes, topApp, tier) to fallbackEmo
     }
 
     private fun fallbackLine(
@@ -311,64 +669,71 @@ object VoiceCallEnforcer {
         }
     }
 
-    private suspend fun synthesizeToCache(
+    internal suspend fun synthesizeToCache(
         context: Context,
         text: String,
         persona: VoicePersona,
-        transactionId: String
+        transactionId: String,
+        emotion: String? = null,
+        turnTag: String = ""
     ): File? = withContext(Dispatchers.IO) {
-        val ports = listOf(LOCAL_SHERPA_PORT, LOCAL_ELEVEN_PORT)
+        val chosenEmotion = emotion?.takeIf { it.isNotBlank() } ?: defaultEmotionFor(persona, tier = 1)
         val payload = JSONObject().apply {
             put("text", text)
             put("voice", persona.id)
             put("persona", persona.id)
+            put("emotion", chosenEmotion)
         }.toString()
 
-        for (port in ports) {
-            val url = HttpUrl.Builder()
-                .scheme("http")
-                .host(LOCAL_LOOPBACK_HOST)
-                .port(port)
-                .addPathSegment("tts")
+        val url = HttpUrl.Builder()
+            .scheme("http")
+            .host(LOCAL_LOOPBACK_HOST)
+            .port(LOCAL_SHERPA_PORT)
+            .addPathSegment("tts")
+            .build()
+
+        try {
+            val req = Request.Builder()
+                .url(url)
+                .post(payload.toRequestBody("application/json".toMediaType()))
                 .build()
-            try {
-                val req = Request.Builder()
-                    .url(url)
-                    .post(payload.toRequestBody("application/json".toMediaType()))
-                    .build()
 
-                ttsClient.newCall(req).execute().use { resp ->
-                    if (!resp.isSuccessful) {
-                        Log.w(TAG, "Local TTS port $port returned HTTP ${resp.code}")
-                        return@use
-                    }
-                    val contentType = resp.header("Content-Type").orEmpty().lowercase()
-                    val bodyBytes = resp.body?.bytes() ?: return@use
-                    if (bodyBytes.isEmpty()) return@use
-
-                    val outFile = File(context.cacheDir, "voice_call_${transactionId.hashCode()}.wav")
-                    if (contentType.contains("application/json")) {
-                        val json = JSONObject(String(bodyBytes))
-                        val b64 = json.optString("audio_base64", "")
-                        val path = json.optString("path", "")
-                        when {
-                            b64.isNotBlank() -> {
-                                outFile.writeBytes(Base64.decode(b64, Base64.DEFAULT))
-                                return@withContext outFile
-                            }
-                            path.isNotBlank() && File(path).exists() -> {
-                                return@withContext File(path)
-                            }
-                            else -> Unit
-                        }
-                    } else {
-                        outFile.writeBytes(bodyBytes)
-                        return@withContext outFile
-                    }
+            ttsClient.newCall(req).execute().use { resp ->
+                if (!resp.isSuccessful) {
+                    Log.w(TAG, "Local TTS port $LOCAL_SHERPA_PORT returned HTTP ${resp.code}")
+                    return@use
                 }
-            } catch (e: Exception) {
-                Log.w(TAG, "Local TTS port $port unreachable: ${e.message}")
+                val contentType = resp.header("Content-Type").orEmpty().lowercase()
+                val bodyBytes = resp.body?.bytes() ?: return@use
+                if (bodyBytes.isEmpty()) return@use
+
+                val outFile = File(context.cacheDir, "voice_call_${transactionId.hashCode()}$turnTag.wav")
+                if (contentType.contains("application/json")) {
+                    val json = JSONObject(String(bodyBytes))
+                    val b64 = json.optString("audio_base64", "")
+                    val path = json.optString("path", "")
+                    when {
+                        b64.isNotBlank() -> {
+                            outFile.writeBytes(Base64.decode(b64, Base64.DEFAULT))
+                            return@withContext outFile
+                        }
+                        path.isNotBlank() && File(path).exists() -> {
+                            return@withContext File(path)
+                        }
+                        else -> Unit
+                    }
+                } else {
+                    outFile.writeBytes(bodyBytes)
+                    Log.d(
+                        TAG,
+                        "TTS OK voice=${persona.id} emotion=${resp.header("X-Voice-Emotion")} " +
+                            "sample=${resp.header("X-Voice-Sample")} genMs=${resp.header("X-Gen-Ms")} bytes=${bodyBytes.size}"
+                    )
+                    return@withContext outFile
+                }
             }
+        } catch (e: Exception) {
+            Log.w(TAG, "Local TTS port $LOCAL_SHERPA_PORT failed: ${e.message}")
         }
         null
     }
@@ -383,6 +748,7 @@ object VoiceCallEnforcer {
         tier: Int,
         persona: VoicePersona,
         spokenText: String,
+        emotion: String,
         audioPath: String?,
         isTest: Boolean
     ) {
@@ -390,7 +756,7 @@ object VoiceCallEnforcer {
 
         val fullScreenIntent = buildCallActivityIntent(
             context, transactionId, taskId, subject, topic,
-            lateMinutes, tier, persona, spokenText, audioPath, isTest
+            lateMinutes, tier, persona, spokenText, emotion, audioPath, isTest
         )
         val fullScreenPi = PendingIntent.getActivity(
             context,
@@ -428,7 +794,7 @@ object VoiceCallEnforcer {
             .build()
 
         NotificationManagerCompat.from(context).notify(callNotificationId(transactionId), notification)
-        Log.d(TAG, "Posted incoming call notification for $transactionId (tier=$tier, cachedAudio=${audioPath != null})")
+        Log.d(TAG, "Posted incoming call notification for $transactionId (tier=$tier, emotion=$emotion, cachedAudio=${audioPath != null})")
     }
 
     private fun buildCallActivityIntent(
@@ -441,6 +807,7 @@ object VoiceCallEnforcer {
         tier: Int,
         persona: VoicePersona,
         spokenText: String,
+        emotion: String,
         audioPath: String?,
         isTest: Boolean
     ): Intent = Intent(context, IncomingCallActivity::class.java).apply {
@@ -455,6 +822,7 @@ object VoiceCallEnforcer {
         putExtra(EXTRA_TIER, tier)
         putExtra(EXTRA_PERSONA_ID, persona.id)
         putExtra(EXTRA_SPOKEN_TEXT, spokenText)
+        putExtra(EXTRA_EMOTION, emotion)
         putExtra(EXTRA_AUDIO_PATH, audioPath)
         putExtra(EXTRA_IS_TEST, isTest)
     }
