@@ -79,9 +79,10 @@ class IncomingCallActivity : Activity() {
     private var tier: Int = 1
     private var persona: VoicePersona = VoicePersona.MARIN
     private var spokenText: String = ""
-    private var openingEmotion: String = "smug"
+    private var openingEmotion: String = "warm"
     private var audioPath: String? = null
     private var isTest: Boolean = false
+    private var isDirectChat: Boolean = false
 
     private var task: StudyTask? = null
     private var interventionCtx: InterventionContext? = null
@@ -101,6 +102,7 @@ class IncomingCallActivity : Activity() {
     private lateinit var chatScroll: ScrollView
     private lateinit var chatContainer: LinearLayout
     private lateinit var sttErrorLabel: TextView
+    private lateinit var ringSpacer: View
     private lateinit var ringingControls: LinearLayout
     private lateinit var activeControls: LinearLayout
     private lateinit var replyInput: EditText
@@ -145,13 +147,18 @@ class IncomingCallActivity : Activity() {
         audioPath = intent.getStringExtra(VoiceCallEnforcer.EXTRA_AUDIO_PATH)
         audioPath?.let { File(it) }?.let { if (it.exists()) tempAudioFiles.add(it) }
         isTest = intent.getBooleanExtra(VoiceCallEnforcer.EXTRA_IS_TEST, false)
+        isDirectChat = intent.getBooleanExtra(VoiceCallEnforcer.EXTRA_IS_DIRECT_CHAT, false)
 
         stt = CheckmateSTT(applicationContext)
         buildUi()
         observeStt()
-        loadContextAsync()
-        startRinging()
-        handler.postDelayed(autoTimeoutRunnable, RING_TIMEOUT_MILLIS)
+        if (isDirectChat) {
+            onAnswer(ringSpacer)
+        } else {
+            loadContextAsync()
+            startRinging()
+            handler.postDelayed(autoTimeoutRunnable, RING_TIMEOUT_MILLIS)
+        }
     }
 
     private fun observeStt() {
@@ -250,7 +257,11 @@ class IncomingCallActivity : Activity() {
         }
 
         val tierBadge = TextView(this).apply {
-            text = if (isTest) "TEST CALL • TIER $tier" else "INCOMING CHECKMATE CALL • TIER $tier"
+            text = when {
+                isDirectChat -> "VOICE CALL • LIVE"
+                isTest -> "TEST CALL • TIER $tier"
+                else -> "INCOMING CHECKMATE CALL • TIER $tier"
+            }
             textSize = 11f
             setTextColor(Color.parseColor("#FF8E95A5"))
             letterSpacing = 0.14f
@@ -285,7 +296,7 @@ class IncomingCallActivity : Activity() {
         })
 
         headerBlock.addView(TextView(this).apply {
-            text = "$subject — $topic"
+            text = if (isDirectChat) "Just talking" else "$subject — $topic"
             textSize = 14f
             setTextColor(Color.parseColor("#FFD0D5E0"))
             gravity = Gravity.CENTER
@@ -293,7 +304,7 @@ class IncomingCallActivity : Activity() {
         })
 
         statusLabel = TextView(this).apply {
-            text = "$lateMinutes min overdue • Ringing…"
+            text = if (isDirectChat) "Connected • Speaking…" else "$lateMinutes min overdue • Ringing…"
             textSize = 13f
             setTextColor(Color.parseColor("#FF4ADE80"))
             gravity = Gravity.CENTER
@@ -336,7 +347,7 @@ class IncomingCallActivity : Activity() {
         root.addView(chatScroll)
 
         // Spacer pushed into layout while ringing so controls stay anchored at bottom.
-        val ringSpacer = View(this).apply {
+        ringSpacer = View(this).apply {
             tag = "ring_spacer"
             layoutParams = LinearLayout.LayoutParams(0, 0, 1f)
         }
@@ -409,24 +420,32 @@ class IncomingCallActivity : Activity() {
                 LinearLayout.LayoutParams.WRAP_CONTENT
             ).apply { bottomMargin = dp(8) }
         }
-        val startNowBtn = pillButton("Starting Now", "#FF16A34A", Color.WHITE, dp(40), textSp = 13f).apply {
-            layoutParams = LinearLayout.LayoutParams(0, dp(40), 1.3f).apply { rightMargin = dp(6) }
-            setOnClickListener { onStartingNow() }
-        }
-        val snoozeBtn = pillButton("Snooze 5m", "#FF1E2330", Color.parseColor("#FFE5E7EB"), dp(40), textSp = 13f).apply {
-            layoutParams = LinearLayout.LayoutParams(0, dp(40), 1f).apply {
-                leftMargin = dp(3)
-                rightMargin = dp(3)
+        if (isDirectChat) {
+            val endCallBtn = pillButton("End Call", "#FF2A2F3D", Color.parseColor("#FFFCA5A5"), dp(40), textSp = 13f).apply {
+                layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(40))
+                setOnClickListener { onEndCall() }
             }
-            setOnClickListener { onSnooze5m() }
+            actionRow.addView(endCallBtn)
+        } else {
+            val startNowBtn = pillButton("Starting Now", "#FF16A34A", Color.WHITE, dp(40), textSp = 13f).apply {
+                layoutParams = LinearLayout.LayoutParams(0, dp(40), 1.3f).apply { rightMargin = dp(6) }
+                setOnClickListener { onStartingNow() }
+            }
+            val snoozeBtn = pillButton("Snooze 5m", "#FF1E2330", Color.parseColor("#FFE5E7EB"), dp(40), textSp = 13f).apply {
+                layoutParams = LinearLayout.LayoutParams(0, dp(40), 1f).apply {
+                    leftMargin = dp(3)
+                    rightMargin = dp(3)
+                }
+                setOnClickListener { onSnooze5m() }
+            }
+            val endCallBtn = pillButton("End Call", "#FF2A2F3D", Color.parseColor("#FFFCA5A5"), dp(40), textSp = 13f).apply {
+                layoutParams = LinearLayout.LayoutParams(0, dp(40), 0.9f).apply { leftMargin = dp(6) }
+                setOnClickListener { onEndCall() }
+            }
+            actionRow.addView(startNowBtn)
+            actionRow.addView(snoozeBtn)
+            actionRow.addView(endCallBtn)
         }
-        val endCallBtn = pillButton("End Call", "#FF2A2F3D", Color.parseColor("#FFFCA5A5"), dp(40), textSp = 13f).apply {
-            layoutParams = LinearLayout.LayoutParams(0, dp(40), 0.9f).apply { leftMargin = dp(6) }
-            setOnClickListener { onEndCall() }
-        }
-        actionRow.addView(startNowBtn)
-        actionRow.addView(snoozeBtn)
-        actionRow.addView(endCallBtn)
         activeControls.addView(actionRow)
 
         // Quick-reply chips for instant one-tap negotiation
@@ -440,12 +459,22 @@ class IncomingCallActivity : Activity() {
         val quickRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
         }
-        listOf(
-            "Opening it now",
-            "Give me 5 min",
-            "Reduce to 30 min",
-            "I'm stuck on a concept"
-        ).forEach { chipText ->
+        val quickReplies = if (isDirectChat) {
+            listOf(
+                "Just want to talk",
+                "Feeling tired",
+                "Need a pep talk",
+                "Cheer me up"
+            )
+        } else {
+            listOf(
+                "Opening it now",
+                "Give me 5 min",
+                "Reduce to 30 min",
+                "I'm stuck on a concept"
+            )
+        }
+        quickReplies.forEach { chipText ->
             val chip = Button(this).apply {
                 text = chipText
                 textSize = 12f
@@ -618,7 +647,8 @@ class IncomingCallActivity : Activity() {
                 ctx = interventionCtx,
                 history = historySnapshot,
                 turnIndex = turnIndex,
-                isTest = isTest
+                isTest = isTest,
+                isDirectChat = isDirectChat
             )
 
             setSendingUi(false)
@@ -873,7 +903,7 @@ class IncomingCallActivity : Activity() {
                     setOnErrorListener { _, what, extra ->
                         Log.w(TAG, "MediaPlayer error ($what, $extra) — falling back to CheckmateTTS")
                         stopAudio()
-                        if (fallbackText.isNotBlank()) CheckmateTTS.speak(this@IncomingCallActivity, fallbackText)
+                        val clean = VoiceCallEnforcer.stripEmojisForTts(fallbackText); if (clean.isNotBlank()) CheckmateTTS.speak(this@IncomingCallActivity, clean)
                         onDone()
                         true
                     }
@@ -887,8 +917,9 @@ class IncomingCallActivity : Activity() {
             }
         }
         // Fallback if local Termux voice bridge was offline or timed out
-        if (fallbackText.isNotBlank()) {
-            CheckmateTTS.speak(this, fallbackText)
+        val cleanFallback = VoiceCallEnforcer.stripEmojisForTts(fallbackText)
+        if (cleanFallback.isNotBlank()) {
+            CheckmateTTS.speak(this, cleanFallback)
         }
         onDone()
     }

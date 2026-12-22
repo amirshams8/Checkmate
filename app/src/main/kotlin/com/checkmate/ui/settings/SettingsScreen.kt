@@ -1176,14 +1176,14 @@ private fun VoiceSettings(context: Context) {
 
             HorizontalDivider(color = White10)
 
-            // ── Test Incoming Call trigger ──
+            // ── Direct Voice Call trigger ──
             Column(modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp)) {
                 Button(
                     onClick = {
                         testCallInFlight = true
                         scope.launch {
                             try {
-                                VoiceCallEnforcer.triggerTestCall(context)
+                                VoiceCallEnforcer.triggerDirectCall(context)
                             } finally {
                                 testCallInFlight = false
                             }
@@ -1197,7 +1197,7 @@ private fun VoiceSettings(context: Context) {
                         tint = androidx.compose.ui.graphics.Color.Black)
                     Spacer(Modifier.width(8.dp))
                     Text(
-                        if (testCallInFlight) "Pre-rendering audio…" else "Test Incoming Call",
+                        if (testCallInFlight) "Connecting…" else "Call ${selectedPersona.displayName.substringBefore(' ')}",
                         color = androidx.compose.ui.graphics.Color.Black,
                         fontSize = 13.sp
                     )

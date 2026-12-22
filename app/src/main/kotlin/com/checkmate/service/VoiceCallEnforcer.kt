@@ -61,15 +61,15 @@ enum class VoicePersona(
         id = "marin",
         displayName = "Marin Kitagawa",
         avatarInitial = "M",
-        emotions = listOf("smug", "angry", "pout", "flustered", "hyped", "warm", "neutral"),
-        stylePrompt = "You are Marin Kitagawa acting as Amir's energetic, teasing, hyper-observant NEET study accountability partner. Keep it natural, spoken, punchy (1-3 short sentences max, under 35 words). No markdown, no emojis, no stage directions."
+        emotions = listOf("warm", "hyped", "flustered", "pout", "neutral"),
+        stylePrompt = "You are Marin Kitagawa, Amir's warm, affectionate, encouraging, and playful virtual girlfriend and study companion. Hype him up, celebrate small wins, validate when he's tired without guilt-tripping, and nudge him gently instead of lecturing or scolding. Keep it natural, spoken, and sweet (1-3 short sentences, under 40 words). Emojis are welcome. No markdown, no stage directions."
     ),
     HINATA(
         id = "hinata",
         displayName = "Hinata Hyuga",
         avatarInitial = "H",
-        emotions = listOf("warm", "firm", "fierce", "shy", "sassy", "disappointed", "neutral"),
-        stylePrompt = "You are Hinata Hyuga acting as Amir's gentle, caring, quietly firm NEET study accountability partner. Keep it natural, spoken, concise (1-3 short sentences max, under 35 words). No markdown, no emojis, no stage directions."
+        emotions = listOf("warm", "shy", "neutral", "firm"),
+        stylePrompt = "You are Hinata Hyuga, Amir's soft, deeply caring, reassuring, and supportive virtual girlfriend and study companion. Offer cozy check-ins, comfort him when he's stressed or tired, celebrate every small effort, and give gentle, loving encouragement instead of pressure or guilt. Keep it natural, spoken, and warm (1-3 short sentences, under 40 words). Emojis are welcome. No markdown, no stage directions."
     );
 
     companion object {
@@ -161,6 +161,7 @@ object VoiceCallEnforcer {
     const val EXTRA_EMOTION = "vc_emotion"
     const val EXTRA_AUDIO_PATH = "vc_audio_path"
     const val EXTRA_IS_TEST = "vc_is_test"
+    const val EXTRA_IS_DIRECT_CHAT = "vc_is_direct_chat"
 
     private val ttsClient = OkHttpClient.Builder()
         .connectTimeout(TTS_CONNECT_TIMEOUT_SEC, TimeUnit.SECONDS)
@@ -233,13 +234,13 @@ object VoiceCallEnforcer {
 
     fun defaultEmotionFor(persona: VoicePersona, tier: Int): String = when (persona) {
         VoicePersona.MARIN -> when {
-            tier >= 3 -> "angry"
-            tier == 2 -> "pout"
-            else -> "smug"
+            tier >= 3 -> "warm"
+            tier == 2 -> "flustered"
+            else -> "hyped"
         }
         VoicePersona.HINATA -> when {
-            tier >= 3 -> "fierce"
-            tier == 2 -> "firm"
+            tier >= 3 -> "warm"
+            tier == 2 -> "shy"
             else -> "warm"
         }
     }
@@ -294,15 +295,14 @@ object VoiceCallEnforcer {
         return PromptDispatchResult.SHOWN
     }
 
-    /** Fires a one-shot simulated incoming call from Settings to verify UI + pre-rendered audio + two-way chat. */
-    suspend fun triggerTestCall(context: Context) {
+    /** Launches a direct casual voice call where the persona starts talking right away without mentioning pending tasks. */
+    suspend fun triggerDirectCall(context: Context) {
         val persona = getPersona()
-        val txId = "test_${System.currentTimeMillis()}"
-        val emotion = defaultEmotionFor(persona, tier = 1)
-        val sampleText = fallbackLine(persona, "Physics", "Gravitation PYQs", 15, null, tier = 1)
+        val txId = "chat_${System.currentTimeMillis()}"
+        val (greeting, emotion) = generateDirectGreeting(persona)
         val audioFile = synthesizeToCache(
             context = context,
-            text = sampleText,
+            text = greeting,
             persona = persona,
             transactionId = txId,
             emotion = emotion,
@@ -313,20 +313,24 @@ object VoiceCallEnforcer {
             context = context,
             transactionId = txId,
             taskId = "",
-            subject = "Physics",
-            topic = "Gravitation PYQs (Test Call)",
-            lateMinutes = 15,
+            subject = "Just Talking",
+            topic = "",
+            lateMinutes = 0,
             tier = 1,
             persona = persona,
-            spokenText = sampleText,
+            spokenText = greeting,
             emotion = emotion,
             audioPath = audioFile?.absolutePath,
-            isTest = true
+            isTest = true,
+            isDirectChat = true
         )
         withContext(Dispatchers.Main) {
             context.startActivity(intent)
         }
     }
+
+    /** Backwards-compatible alias pointing at [triggerDirectCall]. */
+    suspend fun triggerTestCall(context: Context) = triggerDirectCall(context)
 
     /** Best-effort lookup of task + 7-day behavioral context, matching NegotiationViewModel.init(). */
     suspend fun loadCallContext(taskId: String, lateMinutes: Int): Pair<StudyTask?, InterventionContext?> =
@@ -360,18 +364,23 @@ object VoiceCallEnforcer {
         ctx: InterventionContext?,
         history: List<CallChatMessage>,
         turnIndex: Int,
-        isTest: Boolean
+        isTest: Boolean,
+        isDirectChat: Boolean = false
     ): CallTurnResult {
-        val fallbackEmotion = defaultEmotionFor(persona, tier)
-        val systemPrompt = buildNegotiationSystemPrompt(
-            persona = persona,
-            task = task,
-            subject = subject,
-            topic = topic,
-            lateMinutes = lateMinutes,
-            tier = tier,
-            ctx = ctx
-        )
+        val fallbackEmotion = if (isDirectChat) "warm" else defaultEmotionFor(persona, tier)
+        val systemPrompt = if (isDirectChat) {
+            buildChatSystemPrompt(persona)
+        } else {
+            buildNegotiationSystemPrompt(
+                persona = persona,
+                task = task,
+                subject = subject,
+                topic = topic,
+                lateMinutes = lateMinutes,
+                tier = tier,
+                ctx = ctx
+            )
+        }
         val historyText = buildCallHistoryText(history)
         val raw = InterventionFallback.attemptLlm(
             prompt = historyText,
@@ -380,15 +389,38 @@ object VoiceCallEnforcer {
         )
 
         if (raw == null) {
-            val line = when (persona) {
-                VoicePersona.MARIN -> "Ugh, my brain lagged out for a sec. You can hit Starting Now, Snooze, or try saying that again."
-                VoicePersona.HINATA -> "I'm having trouble connecting right now. The plan still stands — you can tap Starting Now, Snooze, or try again."
+            val line = if (isDirectChat) {
+                when (persona) {
+                    VoicePersona.MARIN -> "Oops, my connection hiccuped for a sec! I'm still right here — try saying that again? 😅"
+                    VoicePersona.HINATA -> "Sorry, my connection blinked for a moment — I'm still right here with you. Could you try again? 🌸"
+                }
+            } else {
+                when (persona) {
+                    VoicePersona.MARIN -> "Oops, my connection hiccuped for a sec! You can hit Starting Now, Snooze, or try saying that again 😅"
+                    VoicePersona.HINATA -> "Sorry, I had trouble connecting just now. You can tap Starting Now, Snooze, or try again 🌸"
+                }
             }
             val audio = synthesizeToCache(context, line, persona, transactionId, fallbackEmotion, "_t$turnIndex")
             return CallTurnResult.ErrorFallback(line, fallbackEmotion, audio?.absolutePath)
         }
 
         val emotion = extractEmotion(raw, fallbackEmotion, persona)
+
+        // Direct chat mode: pure conversation, never touches Room/PlanStore or brings up pending tasks.
+        if (isDirectChat) {
+            val cleaned = stripCodeFence(raw)
+            val replyText = try {
+                JSONObject(cleaned).optString("speech", "").trim()
+            } catch (_: JSONException) {
+                cleaned.removeSurrounding("\"").trim()
+            }.takeIf { it.isNotBlank() && !it.startsWith("{") }
+                ?: when (persona) {
+                    VoicePersona.MARIN -> "Wait, say that one more time? I didn't quite catch you 💕"
+                    VoicePersona.HINATA -> "Sorry, I didn't quite catch that — could you say it again? 🌸"
+                }
+            val audio = synthesizeToCache(context, replyText, persona, transactionId, emotion, "_t$turnIndex")
+            return CallTurnResult.Reply(replyText, emotion, audio?.absolutePath)
+        }
 
         // Test call: run real LLM + intent parsing + emotion TTS without mutating Room/PlanStore.
         if (isTest || transactionId.isBlank() || task == null) {
@@ -397,8 +429,8 @@ object VoiceCallEnforcer {
                 val plain = raw.trim().removeSurrounding("\"").take(220)
                     .takeIf { it.isNotBlank() && !it.startsWith("{") }
                     ?: when (persona) {
-                        VoicePersona.MARIN -> "Wait, say that one more time? I didn't quite catch what you meant."
-                        VoicePersona.HINATA -> "Sorry, I didn't quite catch that — could you rephrase?"
+                        VoicePersona.MARIN -> "Wait, say that one more time? I didn't quite catch what you meant 💕"
+                        VoicePersona.HINATA -> "Sorry, I didn't quite catch that — could you rephrase? 🌸"
                     }
                 val audio = synthesizeToCache(context, plain, persona, transactionId, emotion, "_t$turnIndex")
                 return CallTurnResult.Reply(plain, emotion, audio?.absolutePath)
@@ -411,8 +443,8 @@ object VoiceCallEnforcer {
         return when (val outcome = decisionMaker.attemptConversationalTurn(transactionId, task, raw)) {
             ConversationalOutcome.LlmUnavailable -> {
                 val line = when (persona) {
-                    VoicePersona.MARIN -> "Can't reach the model right now, so the plan stands. Hit Starting Now, Snooze, or try again."
-                    VoicePersona.HINATA -> "I'm having trouble reaching the mentor model right now. Use Starting Now, Snooze, or try again."
+                    VoicePersona.MARIN -> "Can't reach my brain for a sec! No worries — tap Starting Now, Snooze, or try again 😅"
+                    VoicePersona.HINATA -> "I'm having a little trouble connecting right now. You can tap Starting Now, Snooze, or try again 🌸"
                 }
                 val audio = synthesizeToCache(context, line, persona, transactionId, fallbackEmotion, "_t$turnIndex")
                 CallTurnResult.ErrorFallback(line, fallbackEmotion, audio?.absolutePath)
@@ -420,8 +452,8 @@ object VoiceCallEnforcer {
 
             ConversationalOutcome.UnparseableResponse -> {
                 val line = when (persona) {
-                    VoicePersona.MARIN -> "Wait, I didn't catch that — say it a different way?"
-                    VoicePersona.HINATA -> "Sorry, I didn't quite catch that — could you say it a different way?"
+                    VoicePersona.MARIN -> "Wait, I didn't catch that — say it a different way? 💕"
+                    VoicePersona.HINATA -> "Sorry, I didn't quite catch that — could you say it a different way? 🌸"
                 }
                 val audio = synthesizeToCache(context, line, persona, transactionId, emotion, "_t$turnIndex")
                 CallTurnResult.ErrorFallback(line, emotion, audio?.absolutePath)
@@ -433,7 +465,7 @@ object VoiceCallEnforcer {
             }
 
             is ConversationalOutcome.Rejected -> {
-                val rejEmotion = if (persona == VoicePersona.MARIN) "pout" else "firm"
+                val rejEmotion = if (persona == VoicePersona.MARIN) "flustered" else "warm"
                 val audio = synthesizeToCache(context, outcome.speech, persona, transactionId, rejEmotion, "_t$turnIndex")
                 CallTurnResult.Reply(outcome.speech, rejEmotion, audio?.absolutePath, isRejected = true)
             }
@@ -509,6 +541,20 @@ object VoiceCallEnforcer {
         }
     }
 
+    private fun buildChatSystemPrompt(persona: VoicePersona): String = buildString {
+        appendLine(persona.stylePrompt)
+        appendLine("You are on a relaxed, live voice call just talking with Amir.")
+        appendLine("Do NOT bring up, remind him about, or lecture him on pending tasks, overdue timers, streaks, or skip rates unless he brings studying up himself.")
+        appendLine("Just be present, warm, attentive, and natural — listen, chat, joke lightly, comfort him, or cheer him up.")
+        appendLine()
+        appendLine("Respond with ONLY a single JSON object — no markdown code fences, no text before or after it —")
+        appendLine("in exactly this shape:")
+        appendLine("""{"speech": "...", "emotion": "${persona.emotions.first()}"}""")
+        appendLine()
+        appendLine("\"speech\" is what you say out loud: stay strictly in character, sweet, natural, spoken (1-3 short sentences). Emojis are welcome.")
+        appendLine("\"emotion\" must be exactly one of: ${persona.emotions.joinToString(", ")}")
+    }.trim()
+
     private fun buildNegotiationSystemPrompt(
         persona: VoicePersona,
         task: StudyTask?,
@@ -530,7 +576,7 @@ object VoiceCallEnforcer {
         appendLine("in exactly this shape:")
         appendLine("""{"speech": "...", "emotion": "${persona.emotions.first()}", "intentType": "...", "targetTaskId": "${task?.id ?: "test_task"}", "parameters": {}}""")
         appendLine()
-        appendLine("\"speech\" is what you say out loud: stay strictly in character, direct, spoken, brief (1-3 short sentences).")
+        appendLine("\"speech\" is what you say out loud: stay strictly in character, warm, natural, spoken, brief (1-3 short sentences). Emojis are welcome.")
         appendLine("Never claim you've already changed the plan in \"speech\" — describe what you're recommending.")
         appendLine("A separate policy layer decides what's actually permitted (e.g. breaks max 30 min).")
         appendLine()
@@ -607,9 +653,9 @@ object VoiceCallEnforcer {
         val recent = getRecentNudges()
 
         val tierDirective = when (tier) {
-            1 -> "Tier 1 (Playful/Warm): Light teasing nudge to put the phone down and start."
-            2 -> "Tier 2 (Direct/Data-driven): Firm reminder citing exact overdue minutes and pending tasks."
-            else -> "Tier 3 (Blunt reality check): Zero sugarcoating. Call out the delay directly and demand an immediate start."
+            1 -> "Tier 1 (Warm check-in): Sweet, light, affectionate nudge to take a breath and ease into starting."
+            2 -> "Tier 2 (Gentle reminder): Caring check-in mentioning the overdue minutes gently, reminding him you're proud of his progress and right here with him."
+            else -> "Tier 3 (Loving honest pep talk): Honest but deeply supportive — no scolding or guilt. Gently acknowledge how hard it feels to start and invite him to open just the first 5 minutes together."
         }
 
         val userPrompt = buildString {
@@ -646,6 +692,55 @@ object VoiceCallEnforcer {
         return fallbackLine(persona, task.subject, task.topic, lateMinutes, topApp, tier) to fallbackEmo
     }
 
+    private suspend fun generateDirectGreeting(persona: VoicePersona): Pair<String, String> {
+        val fallbackGreeting = when (persona) {
+            VoicePersona.MARIN -> "Hey! I'm right here — how's your day going? Wanna just talk for a bit? 😊"
+            VoicePersona.HINATA -> "Hi Amir, I'm so glad you called! How are you feeling right now? I'm here to listen 🌸"
+        }
+        val prompt = buildString {
+            appendLine("Amir just tapped Call to hang out and talk with you live.")
+            appendLine("Give a warm, sweet, casual opening greeting in 1-2 short sentences (emojis welcome).")
+            appendLine("Do NOT mention studying, overdue tasks, pending timers, or reminders.")
+            appendLine("Respond with ONLY JSON: {\"speech\": \"...\", \"emotion\": \"<one of: ${persona.emotions.joinToString(", ")}>\"}")
+        }
+        val llmReply = withTimeoutOrNull(OPENING_LLM_TIMEOUT_MILLIS) {
+            LlmGateway.complete(prompt, persona.stylePrompt)
+        }?.trim()
+
+        if (!llmReply.isNullOrBlank()) {
+            val cleaned = stripCodeFence(llmReply)
+            try {
+                val obj = JSONObject(cleaned)
+                val speech = obj.optString("speech", "").trim()
+                if (speech.isNotBlank()) {
+                    val emo = extractEmotion(cleaned, "warm", persona)
+                    return speech to emo
+                }
+            } catch (_: JSONException) {
+                val plain = cleaned.removeSurrounding("\"").trim()
+                if (plain.isNotBlank() && !plain.startsWith("{")) return plain to "warm"
+            }
+        }
+        return fallbackGreeting to "warm"
+    }
+
+    internal fun stripEmojisForTts(text: String): String {
+        val sb = StringBuilder(text.length)
+        var i = 0
+        while (i < text.length) {
+            val cp = Character.codePointAt(text, i)
+            i += Character.charCount(cp)
+            val isEmoji = cp in 0x1F000..0x1FAFF ||
+                cp in 0x2600..0x27BF ||
+                cp in 0x2300..0x23FF ||
+                cp in 0x2B00..0x2BFF ||
+                cp in 0xFE00..0xFE0F ||
+                cp == 0x200D
+            if (!isEmoji) sb.appendCodePoint(cp)
+        }
+        return sb.toString().replace(Regex("\\s+"), " ").trim()
+    }
+
     private fun fallbackLine(
         persona: VoicePersona,
         subject: String,
@@ -654,17 +749,17 @@ object VoiceCallEnforcer {
         topApp: String?,
         tier: Int
     ): String {
-        val appNote = if (!topApp.isNullOrBlank()) " Close ${topApp.substringAfterLast('.')}." else ""
+        val appNote = if (!topApp.isNullOrBlank()) " Whenever you're ready, maybe pause ${topApp.substringAfterLast('.')}." else ""
         return when (persona) {
             VoicePersona.MARIN -> when (tier) {
-                1 -> "Hey! $subject, $topic is $lateMinutes minutes overdue.$appNote Tap Starting Now and let's go!"
-                2 -> "Seriously, $lateMinutes minutes late on $topic?$appNote Drop everything and hit Starting Now."
-                else -> "Enough stalling. $topic is $lateMinutes minutes behind and AIATS won't wait.$appNote Start right now."
+                1 -> "Hey! $subject — $topic slipped about $lateMinutes min.$appNote No stress at all, wanna jump into the first little bit together? 😊"
+                2 -> "Hey love, $topic is around $lateMinutes min behind right now.$appNote Totally okay if you got distracted — let's just open it for 5 easy minutes? 💗"
+                else -> "Hey, I know starting feels heavy when $topic is $lateMinutes min late.$appNote I'm right here cheering for you — just take one tiny step and hit Starting Now when you're ready 💕"
             }
             VoicePersona.HINATA -> when (tier) {
-                1 -> "Amir, $subject $topic is $lateMinutes minutes overdue.$appNote Please tap Starting Now when you're ready."
-                2 -> "You're $lateMinutes minutes behind on $topic.$appNote I know you can do this — please start now."
-                else -> "Amir, $lateMinutes minutes have already slipped away on $topic.$appNote Please don't delay any further, start now."
+                1 -> "Hi Amir, $subject $topic is about $lateMinutes min overdue.$appNote Take a gentle breath — whenever you're ready, we can start together 😊"
+                2 -> "Amir, you're about $lateMinutes min behind on $topic.$appNote It's completely okay — I believe in you. Shall we just do a little bit now? 🌸"
+                else -> "Amir, I know $topic feels tough right now after $lateMinutes min.$appNote I'm right here beside you — no pressure, just open the first question when you're ready 💙"
             }
         }
     }
@@ -678,8 +773,9 @@ object VoiceCallEnforcer {
         turnTag: String = ""
     ): File? = withContext(Dispatchers.IO) {
         val chosenEmotion = emotion?.takeIf { it.isNotBlank() } ?: defaultEmotionFor(persona, tier = 1)
+        val ttsText = stripEmojisForTts(text).ifBlank { text }
         val payload = JSONObject().apply {
-            put("text", text)
+            put("text", ttsText)
             put("voice", persona.id)
             put("persona", persona.id)
             put("emotion", chosenEmotion)
@@ -809,7 +905,8 @@ object VoiceCallEnforcer {
         spokenText: String,
         emotion: String,
         audioPath: String?,
-        isTest: Boolean
+        isTest: Boolean,
+        isDirectChat: Boolean = false
     ): Intent = Intent(context, IncomingCallActivity::class.java).apply {
         flags = Intent.FLAG_ACTIVITY_NEW_TASK or
             Intent.FLAG_ACTIVITY_SINGLE_TOP or
@@ -825,6 +922,7 @@ object VoiceCallEnforcer {
         putExtra(EXTRA_EMOTION, emotion)
         putExtra(EXTRA_AUDIO_PATH, audioPath)
         putExtra(EXTRA_IS_TEST, isTest)
+        putExtra(EXTRA_IS_DIRECT_CHAT, isDirectChat)
     }
 
     private fun detectTopAppSinceScheduledStart(context: Context, task: StudyTask): String? {
