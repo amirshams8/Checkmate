@@ -125,10 +125,13 @@ object PlanEnforcerEvaluator {
             val verifiedPhysChem: Int
             val source: String
 
-            if (target.todayVerifiedTotal != null && target.todayVerifiedPhysChem != null) {
+            val serverVerifiedTotal = target.todayVerifiedTotal
+            val serverVerifiedPhysChem = target.todayVerifiedPhysChem
+
+            if (serverVerifiedTotal != null && serverVerifiedPhysChem != null) {
                 // Primary path: account-wide server truth across OnePlus, tablet, M51 and web.
-                verifiedTotal = target.todayVerifiedTotal
-                verifiedPhysChem = target.todayVerifiedPhysChem
+                verifiedTotal = serverVerifiedTotal
+                verifiedPhysChem = serverVerifiedPhysChem
                 source = "server_verified"
             } else {
                 // Legacy fallback for older Testmate deploys without today_verified_* fields.
