@@ -1,6 +1,7 @@
 package com.checkmate.automation
 
 import android.accessibilityservice.AccessibilityService
+import android.content.ComponentName
 import android.content.Intent
 import android.graphics.Color
 import android.graphics.PixelFormat
@@ -273,6 +274,22 @@ class AppAutomationService : AccessibilityService() {
     private val floatCoverRect = Rect()
     private var coverPausedUntilMs = 0L
     private val sweepAgainRunnable = Runnable { sweepBlockedWindows(force = true) }
+    private val declaredActivityCache = mutableMapOf<String, Boolean>()
+    private var googleSearchBlockedInForeground = false
+
+    private fun isDeclaredActivity(pkg: String, className: String): Boolean {
+        val key = "$pkg/$className"
+        declaredActivityCache[key]?.let { return it }
+        val declared = try {
+            @Suppress("DEPRECATION")
+            packageManager.getActivityInfo(ComponentName(pkg, className), 0)
+            true
+        } catch (_: Exception) {
+            false
+        }
+        declaredActivityCache[key] = declared
+        return declared
+    }
 
     /**
      * Sends the user Home twice for a blocked package and records the attempt.
@@ -333,6 +350,10 @@ class AppAutomationService : AccessibilityService() {
             val essential = WorkModeManager.essentialPackages(applicationContext)
 
             fun isSweepOffender(p: String): Boolean {
+                if (p == WorkModeManager.GOOGLE_PKG && googleSearchBlockedInForeground &&
+                    (WorkModeManager.isEnforcing() || WorkModeManager.isInPostSkipLockdown())) {
+                    return true
+                }
                 if (p in blocked && p !in essential) return true
                 return screenTimeEnabled && ScreenTimeLock.shouldBlock(applicationContext, p)
             }
@@ -710,6 +731,28 @@ class AppAutomationService : AccessibilityService() {
             return
         }
 
+        // ── Google Search (non-Robin) activity block ─────────────────────────
+        // Google Search and Gemini share com.google.android.googlequicksearchbox,
+        // so the package stays in essentialPackages() and we filter at the Activity
+        // level: Gemini ("robin") activities pass through, while Search/Discover/
+        // Videos-tab activities are bounced whenever Work Mode or lockdown is active.
+        // Only declared Activities update state so dialogs/popups inside Gemini are
+        // never misclassified as Google Search.
+        if (pkg == WorkModeManager.GOOGLE_PKG &&
+            event.eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED) {
+            val cls = event.className?.toString().orEmpty()
+            if (cls.isNotEmpty() && isDeclaredActivity(pkg, cls)) {
+                googleSearchBlockedInForeground =
+                    WorkModeManager.isBlockedGoogleSearchActivity(pkg, cls)
+                if (googleSearchBlockedInForeground &&
+                    (WorkModeManager.isEnforcing() || WorkModeManager.isInPostSkipLockdown())) {
+                    bounceBlockedApp(pkg, BOUNCE_DEBOUNCE_MS)
+                    sweepBlockedWindows(force = true)
+                    return
+                }
+            }
+        }
+
         // ── Work Mode: blocked app check ─────────────────────────────────────
         // isEnforcing() (not the raw isActive flag) so the hardcoded window
         // blocks apps even when no manual task session is running.
@@ -740,10 +783,10 @@ class AppAutomationService : AccessibilityService() {
         if (SweepPolicy.sweepActive(sweepEnforcing, sweepLockdown) &&
             (event.eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED ||
                 (event.eventType == AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED &&
-                    pkg in SweepPolicy.sweepTargets(
+                    (pkg in SweepPolicy.sweepTargets(
                         sweepEnforcing, sweepLockdown,
                         WorkModeManager.getBlockedApps(), WorkModeManager.getEscalationWatchlist()
-                    )))) {
+                    ) || (pkg == WorkModeManager.GOOGLE_PKG && googleSearchBlockedInForeground))))) {
             sweepBlockedWindows()
         }
 

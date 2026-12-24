@@ -82,7 +82,7 @@ object WorkModeManager {
     // here rather than left to whatever the guardian remembers to type into
     // essential_apps_extra. Add more fixed exemptions the same way if needed.
     private const val CHATGPT_PKG = "com.openai.chatgpt"
-    private const val GOOGLE_PKG = "com.google.android.googlequicksearchbox"
+    const val GOOGLE_PKG = "com.google.android.googlequicksearchbox"
     private const val GEMINI_PKG = "com.google.android.apps.bard"
     private const val PW_PKG = "xyz.penpencil.physicswala"           // PhysicsWallah
     private const val YTMUSIC_PKG = "com.google.android.apps.youtube.music"
@@ -457,6 +457,18 @@ object WorkModeManager {
         val base = saved.split(",").filter { it.isNotBlank() }.toSet() + ALWAYS_BLOCKED_APPS
         // Hardcoded after-free-period additions only apply once the free period is over (usual window).
         return if (WorkModeSchedule.isAfterFreePeriod()) base + AFTER_FREE_PERIOD_BLOCKED_APPS else base
+    }
+
+    /**
+     * True when a declared Activity inside [GOOGLE_PKG] is NOT Gemini ("robin") — e.g.
+     * Google Search, Discover, or the Videos tab. Kept separate from [getBlockedApps]
+     * because [GOOGLE_PKG] hosts Gemini's own UI and must stay in [essentialPackages].
+     */
+    fun isBlockedGoogleSearchActivity(pkg: String, activityClassName: String?): Boolean {
+        if (pkg != GOOGLE_PKG) return false
+        val cls = activityClassName?.trim().orEmpty()
+        if (cls.isEmpty()) return false
+        return !cls.contains("robin", ignoreCase = true)
     }
 
     /**
