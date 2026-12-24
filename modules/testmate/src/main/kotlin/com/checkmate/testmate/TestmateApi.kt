@@ -480,6 +480,10 @@ object TestmateApi {
             todayTotalTarget = todayTargetObj?.optInt("total", 0) ?: 0,
             subjectBreakdown = subjectBreakdown(),
             todayCompleted = json.optInt("today_completed", 0),
+            todayVerifiedTotal = if (json.has("today_verified_total") && !json.isNull("today_verified_total"))
+                json.optInt("today_verified_total") else null,
+            todayVerifiedPhysChem = if (json.has("today_verified_phys_chem") && !json.isNull("today_verified_phys_chem"))
+                json.optInt("today_verified_phys_chem") else null,
             capacityCapped = json.optBoolean("capacity_capped", false),
             upcomingTests = upcomingTests(),
             coverageGaps = coverageGaps(),

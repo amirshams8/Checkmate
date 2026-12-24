@@ -200,6 +200,11 @@ data class TestmateDailyTarget(
     /** Physics/Chemistry/Botany/Zoology (+ 'Unclassified'), server display order. */
     val subjectBreakdown: List<TestmateSubjectCoverage>,
     val todayCompleted: Int,
+    /** Account-wide verified attempts today across all devices (deduped by canonical
+     *  question ID, non-blank answer, >=4 s Bio / >=8 s Phys+Chem). Null only on older
+     *  Testmate deployments that do not emit these fields yet. */
+    val todayVerifiedTotal: Int? = null,
+    val todayVerifiedPhysChem: Int? = null,
     val capacityCapped: Boolean,
     val upcomingTests: List<TestmateUpcomingFt>,
     /** Null when syllabus_chapters isn't seeded server-side — [QbankDailyTaskManager]

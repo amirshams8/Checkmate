@@ -121,79 +121,92 @@ object PlanEnforcerEvaluator {
             val chapterSubjectMap = (target.coverageGaps ?: emptyList())
                 .associate { it.chapter.trim().lowercase() to it.subject }
 
-            // 2. Collect candidate session IDs + known subject hints for today only (no prior-day leakage)
-            val sessionSubjectHints = linkedMapOf<String, String?>()
+            val verifiedTotal: Int
+            val verifiedPhysChem: Int
+            val source: String
 
-            for (s in qbankSessions) {
-                if (s.sessionId.isNotBlank()) {
-                    sessionSubjectHints[s.sessionId] = s.subject
+            if (target.todayVerifiedTotal != null && target.todayVerifiedPhysChem != null) {
+                // Primary path: account-wide server truth across OnePlus, tablet, M51 and web.
+                verifiedTotal = target.todayVerifiedTotal
+                verifiedPhysChem = target.todayVerifiedPhysChem
+                source = "server_verified"
+            } else {
+                // Legacy fallback for older Testmate deploys without today_verified_* fields.
+                // 2. Collect candidate session IDs + known subject hints for today only (no prior-day leakage)
+                val sessionSubjectHints = linkedMapOf<String, String?>()
+
+                for (s in qbankSessions) {
+                    if (s.sessionId.isNotBlank()) {
+                        sessionSubjectHints[s.sessionId] = s.subject
+                    }
                 }
-            }
 
-            val observedToday = loadObservedSessions(today)
-            val plannerTodayKey = GapTaskLedger.todayKey()
+                val observedToday = loadObservedSessions(today)
+                val plannerTodayKey = GapTaskLedger.todayKey()
 
-            val gapSessionId = GapTaskLedger.activeTestmateSessionId()
-            if (!gapSessionId.isNullOrBlank()) {
-                val gapIsToday = GapTaskLedger.activeTaskDayKey() == plannerTodayKey ||
-                    !GapTaskLedger.isActiveEvidenceImported() ||
-                    gapSessionId in observedToday
-                if (gapIsToday) {
-                    sessionSubjectHints.putIfAbsent(gapSessionId, GapTaskLedger.activeSubject())
+                val gapSessionId = GapTaskLedger.activeTestmateSessionId()
+                if (!gapSessionId.isNullOrBlank()) {
+                    val gapIsToday = GapTaskLedger.activeTaskDayKey() == plannerTodayKey ||
+                        !GapTaskLedger.isActiveEvidenceImported() ||
+                        gapSessionId in observedToday
+                    if (gapIsToday) {
+                        sessionSubjectHints.putIfAbsent(gapSessionId, GapTaskLedger.activeSubject())
+                    }
                 }
-            }
 
-            for (r in RetentionTaskLedger.allSessions()) {
-                val sid = r.testmateSessionId?.takeIf { it.isNotBlank() } ?: continue
-                val retentionIsToday = r.dayKey == plannerTodayKey ||
-                    !r.evidenceImported ||
-                    sid in observedToday
-                if (retentionIsToday) {
-                    sessionSubjectHints.putIfAbsent(sid, r.subject)
+                for (r in RetentionTaskLedger.allSessions()) {
+                    val sid = r.testmateSessionId?.takeIf { it.isNotBlank() } ?: continue
+                    val retentionIsToday = r.dayKey == plannerTodayKey ||
+                        !r.evidenceImported ||
+                        sid in observedToday
+                    if (retentionIsToday) {
+                        sessionSubjectHints.putIfAbsent(sid, r.subject)
+                    }
                 }
-            }
 
-            for (sid in observedToday) {
-                sessionSubjectHints.putIfAbsent(sid, null)
-            }
+                for (sid in observedToday) {
+                    sessionSubjectHints.putIfAbsent(sid, null)
+                }
 
-            // 3. Fetch results & tally unique valid (non-skipped, non-speed-clicked) attempts
-            val validQuestions = HashMap<String, SubjectGroup>()
+                // 3. Fetch results & tally unique valid (non-skipped, non-speed-clicked) attempts
+                val validQuestions = HashMap<String, SubjectGroup>()
 
-            for ((sessionId, subjectHint) in sessionSubjectHints) {
-                val result = submittedResultsCache[sessionId] ?: when (val outcome = TestmateApi.fetchResult(sessionId)) {
-                    is TestmateResultOutcome.Success -> {
-                        if (outcome.result.breakdown.isNotEmpty()) {
-                            submittedResultsCache[sessionId] = outcome.result
+                for ((sessionId, subjectHint) in sessionSubjectHints) {
+                    val result = submittedResultsCache[sessionId] ?: when (val outcome = TestmateApi.fetchResult(sessionId)) {
+                        is TestmateResultOutcome.Success -> {
+                            if (outcome.result.breakdown.isNotEmpty()) {
+                                submittedResultsCache[sessionId] = outcome.result
+                            }
+                            outcome.result
                         }
-                        outcome.result
+                        is TestmateResultOutcome.Error -> {
+                            // In-progress (404) or transient error: skip for now, retry next cycle.
+                            continue
+                        }
                     }
-                    is TestmateResultOutcome.Error -> {
-                        // In-progress (404) or transient error: skip for now, retry next cycle.
-                        continue
+
+                    for (row in result.breakdown) {
+                        val subjectGroup = resolveSubjectGroup(
+                            sessionSubjectHint = subjectHint,
+                            rowChapter = row.chapter,
+                            testTitle = result.testTitle,
+                            chapterSubjectMap = chapterSubjectMap
+                        )
+                        if (!PlanCompletionGate.isValidAttempt(subjectGroup, row.selectedAnswer, row.timeSpentSeconds)) {
+                            continue
+                        }
+                        val qKey = row.questionId?.takeIf { it.isNotBlank() } ?: "$sessionId#${row.questionNumber}"
+                        val existing = validQuestions[qKey]
+                        if (existing == null || subjectGroup == SubjectGroup.PHYS_CHEM) {
+                            validQuestions[qKey] = subjectGroup
+                        }
                     }
                 }
 
-                for (row in result.breakdown) {
-                    val subjectGroup = resolveSubjectGroup(
-                        sessionSubjectHint = subjectHint,
-                        rowChapter = row.chapter,
-                        testTitle = result.testTitle,
-                        chapterSubjectMap = chapterSubjectMap
-                    )
-                    if (!PlanCompletionGate.isValidAttempt(subjectGroup, row.selectedAnswer, row.timeSpentSeconds)) {
-                        continue
-                    }
-                    val qKey = row.questionId?.takeIf { it.isNotBlank() } ?: "$sessionId#${row.questionNumber}"
-                    val existing = validQuestions[qKey]
-                    if (existing == null || subjectGroup == SubjectGroup.PHYS_CHEM) {
-                        validQuestions[qKey] = subjectGroup
-                    }
-                }
+                verifiedTotal = validQuestions.size
+                verifiedPhysChem = validQuestions.values.count { it == SubjectGroup.PHYS_CHEM }
+                source = "local_fallback(${sessionSubjectHints.size})"
             }
-
-            val verifiedTotal = validQuestions.size
-            val verifiedPhysChem = validQuestions.values.count { it == SubjectGroup.PHYS_CHEM }
 
             PlanCompletionGate.updateProgress(
                 syncedDay = today,
@@ -205,9 +218,9 @@ object PlanEnforcerEvaluator {
 
             DebugTrail.d(
                 TAG,
-                "evaluate: day=$today verified=$verifiedTotal/${targets.targetTotal} " +
+                "evaluate: day=$today source=$source verified=$verifiedTotal/${targets.targetTotal} " +
                     "physChem=$verifiedPhysChem/${targets.targetPhysChem} " +
-                    "sessions=${sessionSubjectHints.size} holding=${PlanCompletionGate.isHoldingLockdown()}"
+                    "holding=${PlanCompletionGate.isHoldingLockdown()}"
             )
 
             // Reconcile immediately so hitting the target releases WorkMode/ScreenTimeLock within seconds.
