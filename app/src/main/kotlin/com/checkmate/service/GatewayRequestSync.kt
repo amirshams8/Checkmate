@@ -114,7 +114,7 @@ object GatewayRequestSync {
     const val MIN_STUDY_MINUTES = 10
     const val MAX_STUDY_MINUTES = 120
     const val DEFAULT_STUDY_MINUTES = 45
-    const val MAX_AI_TASKS_PER_DAY = 15
+    const val MAX_AI_TASKS_PER_DAY = Int.MAX_VALUE
     /** Stored in StudyTask.rationale so AI-created tasks can be counted (and told apart) later. */
     private const val AI_TASK_MARKER = "Requested by an AI assistant"
     private val HHMM = Regex("""^([01]\d|2[0-3]):[0-5]\d$""")
@@ -261,9 +261,7 @@ object GatewayRequestSync {
         val taskType = studyTaskType(p.optStr("study_type"))
 
         val today = PlanStore.getTodayTasksSnapshot_Sync()
-        if (today.count { it.rationale.startsWith(AI_TASK_MARKER) } >= MAX_AI_TASKS_PER_DAY) {
-            return Decision(false, "Already $MAX_AI_TASKS_PER_DAY AI-requested tasks today; Checkmate won't add more until tomorrow.", "DAILY_AI_TASK_LIMIT")
-        }
+        // AI daily task quota limit removed
         val open = today.any {
             it.state != TaskState.DONE && it.state != TaskState.SKIPPED &&
                 norm(it.subject) == norm(subject) && norm(it.topic) == norm(topic)
@@ -456,9 +454,7 @@ object GatewayRequestSync {
                     if (minutes !in MIN_STUDY_MINUTES..MAX_STUDY_MINUTES) {
                         return fail(i, "DURATION_OUT_OF_RANGE", "a study task must be $MIN_STUDY_MINUTES-$MAX_STUDY_MINUTES minutes (got $minutes).")
                     }
-                    if (working.count { it.rationale.startsWith(AI_TASK_MARKER) } >= MAX_AI_TASKS_PER_DAY) {
-                        return fail(i, "DAILY_AI_TASK_LIMIT", "already $MAX_AI_TASKS_PER_DAY AI-requested tasks today.")
-                    }
+                    // AI daily task quota limit removed
                     if (working.any {
                             it.state != TaskState.DONE && it.state != TaskState.SKIPPED &&
                                 norm(it.subject) == norm(subject) && norm(it.topic) == norm(topic)
