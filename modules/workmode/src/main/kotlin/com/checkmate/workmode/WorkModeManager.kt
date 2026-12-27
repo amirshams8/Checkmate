@@ -85,6 +85,9 @@ object WorkModeManager {
     const val GOOGLE_PKG = "com.google.android.googlequicksearchbox"
     private const val GEMINI_PKG = "com.google.android.apps.bard"
     private const val PW_PKG = "xyz.penpencil.physicswala"           // PhysicsWallah
+    private const val MYAAKASH_PKG = "com.aakash.myaakashapp"        // MyAakash eBook / Q-bank
+    private const val JARVIS_PKG = "com.jarvismini"                  // Jarvis automation bridge
+    private const val JARVIS_DEVTOOLS_PKG = "com.jarvismini.devtools"
     private const val YTMUSIC_PKG = "com.google.android.apps.youtube.music"
     private const val FIIO_PKG = "com.fiio.control"                  // FiiO Control
     private const val HIKCONNECT_PKG = "com.connect.enduser"         // Hik-Connect camera app
@@ -417,6 +420,9 @@ object WorkModeManager {
         result.add(GOOGLE_PKG)
         result.add(GEMINI_PKG)
         result.add(PW_PKG)
+        result.add(MYAAKASH_PKG)
+        result.add(JARVIS_PKG)
+        result.add(JARVIS_DEVTOOLS_PKG)
         result.add(YTMUSIC_PKG)
         result.add(FIIO_PKG)
         result.add(HIKCONNECT_PKG)

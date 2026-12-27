@@ -3,6 +3,7 @@ package com.checkmate.automation
 import android.accessibilityservice.AccessibilityService
 import android.content.ComponentName
 import android.content.Intent
+import android.database.ContentObserver
 import android.graphics.Color
 import android.graphics.PixelFormat
 import android.graphics.Rect
@@ -25,6 +26,7 @@ import com.checkmate.workmode.ForegroundPinGate
 import com.checkmate.workmode.FreeWindowLocation
 import com.checkmate.workmode.GatewayDistractionEnforcer
 import com.checkmate.workmode.GatewayEnforcementPolicy
+import com.checkmate.workmode.JarvisLease
 import com.checkmate.workmode.KillGapGuard
 import com.checkmate.workmode.LockdownSweepRequest
 import com.checkmate.workmode.NightCurfew
@@ -589,9 +591,18 @@ class AppAutomationService : AccessibilityService() {
         }
     }
 
+    private val jarvisLeaseObserver = object : ContentObserver(touchBlockerHandler) {
+        override fun onChange(selfChange: Boolean) {
+            enforceNightCurfew()
+            if (JarvisLease.isActive(applicationContext)) {
+                removeFloatCover()
+            }
+        }
+    }
+
     private fun enforceNightCurfew() {
         try {
-            if (NightCurfew.shouldFreeze()) {
+            if (NightCurfew.shouldFreeze(applicationContext)) {
                 if (!curfewFrozen) {
                     curfewFrozen = true
                     performGlobalAction(GLOBAL_ACTION_HOME) // don't leave an app up under the freeze
@@ -599,8 +610,8 @@ class AppAutomationService : AccessibilityService() {
                 blockTouchesBriefly(CURFEW_ARM_MS)
             } else if (curfewFrozen) {
                 curfewFrozen = false
-                // Curfew ended or guardian override: lift only OUR freeze, never a confirmed
-                // uninstall-guard block.
+                // Curfew ended, guardian override, or Jarvis automation lease: lift only OUR freeze,
+                // never a confirmed uninstall-guard block.
                 releaseIfNotConfirmedGuarded()
             }
         } catch (e: Exception) {
@@ -611,6 +622,9 @@ class AppAutomationService : AccessibilityService() {
     override fun onServiceConnected() {
         super.onServiceConnected()
         Log.d(TAG, "=== AutomationService CONNECTED ===")
+        runCatching {
+            contentResolver.registerContentObserver(JarvisLease.settingUri, false, jarvisLeaseObserver)
+        }
         touchBlockerHandler.removeCallbacks(curfewTickRunnable)
         touchBlockerHandler.post(curfewTickRunnable)
         // BUGFIX (post-restart Force Stop loophole): this is the moment the normal
@@ -637,12 +651,18 @@ class AppAutomationService : AccessibilityService() {
             sweepBlockedWindows(force = true)
         }
 
+        val jarvisLeaseActive = JarvisLease.isActive(applicationContext)
+
         // TYPE_WINDOWS_CHANGED carries no package name, so it has to be handled
         // before the packageName guard below. It fires when a window is added,
         // moved, resized or removed — which is exactly what a OnePlus/ColorOS
         // floating window does, and the only signal we get when a blocked app
         // that is already running is dragged back up into a floating window.
         if (event.eventType == AccessibilityEvent.TYPE_WINDOWS_CHANGED) {
+            if (jarvisLeaseActive) {
+                if (floatCoverView != null) removeFloatCover()
+                return
+            }
             if (SweepPolicy.sweepActive(WorkModeManager.isEnforcing(), WorkModeManager.isInPostSkipLockdown()) ||
                 ScreenTimeLock.isEnabled() ||
                 floatCoverView != null) sweepBlockedWindows()
@@ -683,6 +703,7 @@ class AppAutomationService : AccessibilityService() {
         // recording, so it never feeds the guardian-alert counter.
         // Also re-checked on throttled content-change events: a movie playing in one player
         // emits no window-state events, so the limits could otherwise never trip mid-playback.
+        if (!jarvisLeaseActive) {
         val screenTimeCheck = event.eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED ||
             (event.eventType == AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED &&
                 now - lastScreenTimeCheckAt > 15_000L)
@@ -797,6 +818,7 @@ class AppAutomationService : AccessibilityService() {
                 event.eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED) {
                 checkAndBlockUrl(pkg)
             }
+        }
         }
 
         // ── Uninstall / device-admin-disable / accessibility-disable watchdog ──
@@ -1301,6 +1323,7 @@ class AppAutomationService : AccessibilityService() {
     }
 
     override fun onDestroy() {
+        runCatching { contentResolver.unregisterContentObserver(jarvisLeaseObserver) }
         touchBlockerHandler.removeCallbacks(curfewTickRunnable)
         removeTouchBlocker()
         removeFloatCover()

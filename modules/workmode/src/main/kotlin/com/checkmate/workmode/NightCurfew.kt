@@ -1,5 +1,6 @@
 package com.checkmate.workmode
 
+import android.content.Context
 import java.util.Calendar
 
 /**
@@ -29,6 +30,9 @@ object NightCurfew {
         return hour >= START_HOUR || hour < END_HOUR
     }
 
-    /** True when the screen must be frozen right now: in curfew and no guardian override. */
-    fun shouldFreeze(): Boolean = isWithinCurfew() && !UninstallGuard.hasRemoteOverride()
+    /** True when the screen must be frozen right now: in curfew, no guardian override, and no active Jarvis automation lease. */
+    fun shouldFreeze(context: Context? = null): Boolean =
+        isWithinCurfew() &&
+            !UninstallGuard.hasRemoteOverride() &&
+            (context == null || !JarvisLease.isActive(context))
 }
