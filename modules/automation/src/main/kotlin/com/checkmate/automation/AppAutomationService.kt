@@ -539,12 +539,13 @@ class AppAutomationService : AccessibilityService() {
         }
 
         // ── Work Mode: blocked website check ─────────────────────────────────
-        // M51: also runs while BrowserLock is on, so claude.ai is blocked in browsers (and only that).
+        // M51: also runs while BrowserLock or the 00:00-10:00 social lock is on.
         if (pkg in BROWSER_PACKAGES &&
             DomainPolicy.urlCheckActive(
                 WorkModeManager.isEnforcing(),
                 WorkModeManager.isInPostSkipLockdown(),
-                BrowserLock.isActive()
+                BrowserLock.isActive(),
+                BrowserLock.isSocialLockActive()
             )) {
             if (event.eventType == AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED ||
                 event.eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED) {
@@ -861,7 +862,8 @@ class AppAutomationService : AccessibilityService() {
             enforcing = WorkModeManager.isEnforcing(),
             inLockdown = WorkModeManager.isInPostSkipLockdown(),
             blocked = WorkModeManager.getBlockedDomains(),
-            browserLock = BrowserLock.isActive()
+            browserLock = BrowserLock.isActive(),
+            socialLock = BrowserLock.isSocialLockActive()
         )
         val matched = DomainPolicy.match(hostname, blockedDomains) ?: return
 

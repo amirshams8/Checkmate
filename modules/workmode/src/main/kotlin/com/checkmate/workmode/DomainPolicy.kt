@@ -30,26 +30,33 @@ object DomainPolicy {
 
     /**
      * True when the browser URL check must run: Work Mode enforcement, a post-skip lockdown,
-     * or (M51 build) the [BrowserLock] being on.
+     * or (M51 build) [BrowserLock] / the 00:00-10:00 social lock being on.
      */
-    fun urlCheckActive(enforcing: Boolean, inLockdown: Boolean, browserLock: Boolean = false): Boolean =
-        enforcing || inLockdown || browserLock
+    fun urlCheckActive(
+        enforcing: Boolean,
+        inLockdown: Boolean,
+        browserLock: Boolean = false,
+        socialLock: Boolean = false
+    ): Boolean = enforcing || inLockdown || browserLock || socialLock
 
     /**
      * Domains treated as blocked: the guardian's blocked list while enforcing, that list
-     * plus [LOCKDOWN_DOMAINS] while a lockdown is active, and (M51 build) [BrowserLock.DOMAINS]
-     * (claude.ai only) while the browser lock is on. Empty when none applies.
+     * plus [LOCKDOWN_DOMAINS] while a lockdown is active, (M51 build) [BrowserLock.DOMAINS]
+     * (claude.ai) while the browser lock is on, and [BrowserLock.SOCIAL_DOMAINS]
+     * (youtube.com / youtu.be / instagram.com) while the 00:00-10:00 social lock is on.
      */
     fun blockedDomains(
         enforcing: Boolean,
         inLockdown: Boolean,
         blocked: Set<String>,
-        browserLock: Boolean = false
+        browserLock: Boolean = false,
+        socialLock: Boolean = false
     ): Set<String> {
         val result = mutableSetOf<String>()
         if (enforcing || inLockdown) result += blocked
         if (inLockdown) result += LOCKDOWN_DOMAINS
         if (browserLock) result += BrowserLock.DOMAINS
+        if (socialLock) result += BrowserLock.SOCIAL_DOMAINS
         return result
     }
 

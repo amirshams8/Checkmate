@@ -41,10 +41,31 @@ object BrowserLock {
         "claude.ai"
     )
 
+    /** 24h hour the overnight/morning YouTube & Instagram lock ends (10:00 AM, exclusive). */
+    const val SOCIAL_END_HOUR = 10
+
+    /** YouTube & Instagram apps blocked during 00:00-10:00 (YouTube Music stays allowed). */
+    val SOCIAL_PACKAGES: Set<String> = setOf(
+        "com.google.android.youtube",     // YouTube
+        "com.instagram.android"           // Instagram
+    )
+
+    /** YouTube & Instagram websites blocked in browsers during 00:00-10:00. */
+    val SOCIAL_DOMAINS: Set<String> = setOf(
+        "youtube.com",
+        "youtu.be",
+        "instagram.com"
+    )
+
     /** True whenever the lock must be enforced: everything outside 16:30-18:00. */
     fun isActive(
         cal: Calendar = Calendar.getInstance().apply { timeInMillis = TrustedTime.nowMillis() }
     ): Boolean = !WorkModeSchedule.isInFreeWindow(cal)
+
+    /** True while the trusted clock is between 00:00 (inclusive) and 10:00 (exclusive). */
+    fun isSocialLockActive(
+        cal: Calendar = Calendar.getInstance().apply { timeInMillis = TrustedTime.nowMillis() }
+    ): Boolean = cal.get(Calendar.HOUR_OF_DAY) < SOCIAL_END_HOUR
 
     /**
      * Packages to block while [isActive]: [PACKAGES] minus the essentials. Call only when
@@ -53,5 +74,14 @@ object BrowserLock {
     fun targets(context: Context): Set<String> {
         val essential = try { WorkModeManager.essentialPackages(context) } catch (_: Exception) { emptySet() }
         return PACKAGES - essential
+    }
+
+    /**
+     * Social packages to block while [isSocialLockActive] (00:00-10:00): [SOCIAL_PACKAGES]
+     * minus essentials.
+     */
+    fun socialTargets(context: Context): Set<String> {
+        val essential = try { WorkModeManager.essentialPackages(context) } catch (_: Exception) { emptySet() }
+        return SOCIAL_PACKAGES - essential
     }
 }

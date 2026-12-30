@@ -52,6 +52,26 @@ class DomainPolicyTest {
     }
 
     @Test
+    fun socialLockBlocksYouTubeAndInstagramUntil10Am() {
+        assertTrue(DomainPolicy.urlCheckActive(enforcing = false, inLockdown = false, socialLock = true))
+        val domains = DomainPolicy.blockedDomains(false, false, guardian, socialLock = true)
+        assertEquals(setOf("youtube.com", "youtu.be", "instagram.com"), domains)
+        assertEquals("youtube.com", DomainPolicy.match("m.youtube.com", domains))
+        assertEquals("youtu.be", DomainPolicy.match("youtu.be", domains))
+        assertEquals("instagram.com", DomainPolicy.match("www.instagram.com", domains))
+        assertNull(DomainPolicy.match("claude.ai", domains))
+
+        val cal959 = java.util.Calendar.getInstance().apply {
+            set(java.util.Calendar.HOUR_OF_DAY, 9); set(java.util.Calendar.MINUTE, 59)
+        }
+        val cal1000 = java.util.Calendar.getInstance().apply {
+            set(java.util.Calendar.HOUR_OF_DAY, 10); set(java.util.Calendar.MINUTE, 0)
+        }
+        assertTrue(BrowserLock.isSocialLockActive(cal959))
+        assertFalse(BrowserLock.isSocialLockActive(cal1000))
+    }
+
+    @Test
     fun matchDoesNotHitLookalikeHosts() {
         val domains = DomainPolicy.blockedDomains(false, true, emptySet())
         assertNull(DomainPolicy.match("notyoutube.com", domains))

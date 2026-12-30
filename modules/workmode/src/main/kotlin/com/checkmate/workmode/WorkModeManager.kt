@@ -175,21 +175,26 @@ object WorkModeManager {
     fun isEnforcing(): Boolean = _isActive.value || WorkModeSchedule.isWithinScheduledWindow()
 
     /**
-     * M51 build: true when ANY app block must run right now — Work Mode enforcement, or the
-     * Play Store / Claude app lock ([BrowserLock]: everything outside the 16:30-18:00 slot). The
-     * app-bounce and window-sweep paths key off this; website blocking (claude.ai only, via
-     * [DomainPolicy]) is gated separately in AppAutomationService.
+     * M51 build: true when ANY app block must run right now — Work Mode enforcement, the
+     * Play Store / Claude / Chrome / Brave lock ([BrowserLock]: everything outside 16:30-18:00),
+     * or the overnight/morning YouTube & Instagram lock ([BrowserLock.isSocialLockActive]: 00:00-10:00).
      */
-    fun isBlocking(): Boolean = isEnforcing() || BrowserLock.isActive()
+    fun isBlocking(): Boolean = isEnforcing() || BrowserLock.isActive() || BrowserLock.isSocialLockActive()
 
     /**
      * M51 build: the packages to bounce right now. The Work Mode blocklist only while
      * [isEnforcing] (so a holiday easing still applies to it), plus [BrowserLock.targets]
-     * while the browser lock is on. Essential packages are exempted by the callers, as before.
+     * while the browser lock is on, plus [BrowserLock.socialTargets] during 00:00-10:00.
+     * Essential packages are exempted by the callers, as before.
      */
     fun effectiveBlockedApps(context: Context): Set<String> {
         val base = if (isEnforcing()) getBlockedApps() else emptySet()
-        return if (BrowserLock.isActive()) base + BrowserLock.targets(context) else base
+        val withBrowsers = if (BrowserLock.isActive()) base + BrowserLock.targets(context) else base
+        return if (BrowserLock.isSocialLockActive()) {
+            withBrowsers + BrowserLock.socialTargets(context)
+        } else {
+            withBrowsers
+        }
     }
 
     /**
