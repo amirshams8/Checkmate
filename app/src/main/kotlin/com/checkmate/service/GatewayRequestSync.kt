@@ -418,7 +418,7 @@ object GatewayRequestSync {
             if (requestedMinutes !in MIN_STUDY_MINUTES..MAX_STUDY_MINUTES) {
                 return Decision(false, "Duration must be $MIN_STUDY_MINUTES-$MAX_STUDY_MINUTES minutes (got $requestedMinutes).", "DURATION_OUT_OF_RANGE")
             }
-            if (task.learningIntent != null && requestedMinutes != task.durationMinutes) {
+            if (!task.isCustom && requestedMinutes != task.durationMinutes) {
                 return Decision(false, "Checkmate sized this repair task itself; ask only for a new time, not a new length.", "DURATION_LOCKED")
             }
         }
@@ -448,8 +448,9 @@ object GatewayRequestSync {
         else -> TaskType.PRACTICE
     }
 
-    /** Checkmate's own engine task (repair / retention / qbank). Time may move; topic and length are Checkmate's. */
-    private fun isEngineTask(t: StudyTask): Boolean = !t.isCustom || t.learningIntent != null
+    /** Checkmate's own engine task (repair / retention / qbank). Time may move; topic and length are Checkmate's.
+     *  AI-created custom retention tasks have isCustom=true and remain editable over MCP. */
+    private fun isEngineTask(t: StudyTask): Boolean = !t.isCustom
 
     private fun decideDeleteTask(req: Pending): Decision {
         val p = req.payload
@@ -658,7 +659,7 @@ object GatewayRequestSync {
                         if (requestedMinutes !in MIN_STUDY_MINUTES..MAX_STUDY_MINUTES) {
                             return fail(i, "DURATION_OUT_OF_RANGE", "duration must be $MIN_STUDY_MINUTES-$MAX_STUDY_MINUTES minutes (got $requestedMinutes).")
                         }
-                        if (task.learningIntent != null && requestedMinutes != task.durationMinutes) {
+                        if (!task.isCustom && requestedMinutes != task.durationMinutes) {
                             return fail(i, "DURATION_LOCKED", "Checkmate sized that repair task itself; ask only for a new time.")
                         }
                     }
@@ -775,7 +776,7 @@ object GatewayRequestSync {
         val forcedUsed = force && ordered.any {
             val s = placed.getValue(it.id)
             val e = s + it.durationMinutes
-            blockedOverlap(s, e) != null || s < ws || e > we
+            blockedOverlap(s, e) != null || !FreeSlotCalculator.isWithinWindow(s, e, ws, we)
         }
         val forcedNote = if (forcedUsed) " (forced: study window / blocked slot overridden)" else ""
         val lineup = ordered.joinToString("; ") { "${FreeSlotCalculator.formatMinutes(placed.getValue(it.id))} ${it.subject}: ${it.topic}" }
@@ -938,7 +939,7 @@ object GatewayRequestSync {
             return SlotProblem("BLOCKED_SLOT", "$range overlaps the blocked slot '$blocked'. Resend with force=true to override it.$suggestionText")
         }
         val (ws, we) = studyWindow()
-        if (start < ws || end > we) {
+        if (!FreeSlotCalculator.isWithinWindow(start, end, ws, we)) {
             return SlotProblem(
                 "OUTSIDE_WINDOW",
                 "$range is outside the student's study window (${FreeSlotCalculator.formatMinutes(ws)}-${FreeSlotCalculator.formatMinutes(we)}). Resend with force=true to override it.$suggestionText"
@@ -952,7 +953,9 @@ object GatewayRequestSync {
         val hit = ConsultationProfile.load().blockedSlots.firstOrNull { slot ->
             val s = FreeSlotCalculator.parseTimeOrNull(slot.startTime) ?: return@firstOrNull false
             val e = FreeSlotCalculator.parseTimeOrNull(slot.endTime) ?: return@firstOrNull false
-            e > s && start < e && end > s
+            if (e > s) start < e && end > s
+            else if (e < s) (start < e && end > 0) || (start < MINUTES_PER_DAY && end > s)
+            else false
         } ?: return null
         return hit.label.ifBlank { "blocked time" }
     }
