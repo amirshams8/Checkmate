@@ -4768,7 +4768,7 @@ object GatewayRequestSync {
             if (requestedMinutes !in MIN_STUDY_MINUTES..MAX_STUDY_MINUTES) {
                 return Decision(false, "Duration must be $MIN_STUDY_MINUTES-$MAX_STUDY_MINUTES minutes (got $requestedMinutes).", "DURATION_OUT_OF_RANGE")
             }
-            if (task.learningIntent != null && requestedMinutes != task.durationMinutes) {
+            if (!task.isCustom && requestedMinutes != task.durationMinutes) {
                 return Decision(false, "Checkmate sized this repair task itself; ask only for a new time, not a new length.", "DURATION_LOCKED")
             }
         }
@@ -4798,8 +4798,9 @@ object GatewayRequestSync {
         else -> TaskType.PRACTICE
     }
 
-    /** Checkmate's own engine task (repair / retention / qbank). Time may move; topic and length are Checkmate's. */
-    private fun isEngineTask(t: StudyTask): Boolean = !t.isCustom || t.learningIntent != null
+    /** Checkmate's own engine task (repair / retention / qbank). Time may move; topic and length are Checkmate's.
+     *  AI-created custom retention tasks have isCustom=true and remain editable over MCP. */
+    private fun isEngineTask(t: StudyTask): Boolean = !t.isCustom
 
     private fun decideDeleteTask(req: Pending): Decision {
         val p = req.payload
@@ -5008,7 +5009,7 @@ object GatewayRequestSync {
                         if (requestedMinutes !in MIN_STUDY_MINUTES..MAX_STUDY_MINUTES) {
                             return fail(i, "DURATION_OUT_OF_RANGE", "duration must be $MIN_STUDY_MINUTES-$MAX_STUDY_MINUTES minutes (got $requestedMinutes).")
                         }
-                        if (task.learningIntent != null && requestedMinutes != task.durationMinutes) {
+                        if (!task.isCustom && requestedMinutes != task.durationMinutes) {
                             return fail(i, "DURATION_LOCKED", "Checkmate sized that repair task itself; ask only for a new time.")
                         }
                     }
@@ -5125,7 +5126,7 @@ object GatewayRequestSync {
         val forcedUsed = force && ordered.any {
             val s = placed.getValue(it.id)
             val e = s + it.durationMinutes
-            blockedOverlap(s, e) != null || s < ws || e > we
+            blockedOverlap(s, e) != null || !FreeSlotCalculator.isWithinWindow(s, e, ws, we)
         }
         val forcedNote = if (forcedUsed) " (forced: study window / blocked slot overridden)" else ""
         val lineup = ordered.joinToString("; ") { "${FreeSlotCalculator.formatMinutes(placed.getValue(it.id))} ${it.subject}: ${it.topic}" }
@@ -5288,7 +5289,7 @@ object GatewayRequestSync {
             return SlotProblem("BLOCKED_SLOT", "$range overlaps the blocked slot '$blocked'. Resend with force=true to override it.$suggestionText")
         }
         val (ws, we) = studyWindow()
-        if (start < ws || end > we) {
+        if (!FreeSlotCalculator.isWithinWindow(start, end, ws, we)) {
             return SlotProblem(
                 "OUTSIDE_WINDOW",
                 "$range is outside the student's study window (${FreeSlotCalculator.formatMinutes(ws)}-${FreeSlotCalculator.formatMinutes(we)}). Resend with force=true to override it.$suggestionText"
@@ -5302,7 +5303,9 @@ object GatewayRequestSync {
         val hit = ConsultationProfile.load().blockedSlots.firstOrNull { slot ->
             val s = FreeSlotCalculator.parseTimeOrNull(slot.startTime) ?: return@firstOrNull false
             val e = FreeSlotCalculator.parseTimeOrNull(slot.endTime) ?: return@firstOrNull false
-            e > s && start < e && end > s
+            if (e > s) start < e && end > s
+            else if (e < s) (start < e && end > 0) || (start < MINUTES_PER_DAY && end > s)
+            else false
         } ?: return null
         return hit.label.ifBlank { "blocked time" }
     }
@@ -34158,7 +34161,8 @@ Rules:
             val (eh, em) = end.split(":").map { it.toInt() }
             val startMin = sh * 60 + sm
             val endMin   = eh * 60 + em
-            ((endMin - startMin) / 60f).coerceAtLeast(1f)
+            val spanMin  = if (endMin > startMin) endMin - startMin else (24 * 60 - startMin) + endMin
+            (spanMin / 60f).coerceIn(1f, 24f)
         } catch (_: Exception) { 8f }
     }
 }
@@ -34205,28 +34209,45 @@ object FreeSlotCalculator {
     ): List<FreeSlot> {
         val windowStart = parseMinutesOrNull(studyStartTime) ?: DEFAULT_WINDOW_START
         val windowEnd   = parseMinutesOrNull(studyEndTime) ?: DEFAULT_WINDOW_END
-        if (windowEnd <= windowStart) return emptyList()
+        if (windowEnd == windowStart) return emptyList()
 
-        val blocked = blockedSlots
-            .mapNotNull { slot ->
-                val s = parseMinutesOrNull(slot.startTime) ?: return@mapNotNull null
-                val e = parseMinutesOrNull(slot.endTime) ?: return@mapNotNull null
-                if (e <= s) return@mapNotNull null
-                val clippedStart = s.coerceIn(windowStart, windowEnd)
-                val clippedEnd   = e.coerceIn(windowStart, windowEnd)
-                if (clippedEnd <= clippedStart) null else clippedStart to clippedEnd
+        // Overnight study windows (e.g. 10:00 -> 05:00) cover two contiguous parts of
+        // today's 24h clock: [00:00, windowEnd) and [windowStart, 24:00).
+        val baseWindows: List<FreeSlot> = if (windowEnd > windowStart) {
+            listOf(FreeSlot(windowStart, windowEnd))
+        } else {
+            buildList {
+                if (windowEnd > 0) add(FreeSlot(0, windowEnd))
+                if (windowStart < MINUTES_PER_DAY) add(FreeSlot(windowStart, MINUTES_PER_DAY))
             }
-            .sortedBy { it.first }
-            .let { mergeOverlapping(it) }
-
-        val free = mutableListOf<FreeSlot>()
-        var cursor = windowStart
-        for ((bStart, bEnd) in blocked) {
-            if (bStart > cursor) free.add(FreeSlot(cursor, bStart))
-            cursor = maxOf(cursor, bEnd)
         }
-        if (cursor < windowEnd) free.add(FreeSlot(cursor, windowEnd))
-        return free.filter { it.durationMinutes > 0 }
+
+        val blockedRanges = mutableListOf<Pair<Int, Int>>()
+        for (slot in blockedSlots) {
+            val s = parseMinutesOrNull(slot.startTime) ?: continue
+            val e = parseMinutesOrNull(slot.endTime) ?: continue
+            if (e == s) continue
+            if (e > s) {
+                blockedRanges.add(s to e)
+            } else {
+                // Overnight blocked slot wraps past midnight too.
+                if (e > 0) blockedRanges.add(0 to e)
+                if (s < MINUTES_PER_DAY) blockedRanges.add(s to MINUTES_PER_DAY)
+            }
+        }
+
+        return subtractOccupied(baseWindows, blockedRanges)
+    }
+
+    /** True when [start, end) fits inside the study window [windowStart, windowEnd),
+     *  supporting both daytime (ws < we) and overnight wrap-around (ws > we) windows. */
+    fun isWithinWindow(start: Int, end: Int, windowStart: Int, windowEnd: Int): Boolean {
+        if (windowEnd == windowStart) return false
+        return if (windowEnd > windowStart) {
+            start >= windowStart && end <= windowEnd
+        } else {
+            end <= windowEnd || start >= windowStart
+        }
     }
 
     private fun mergeOverlapping(ranges: List<Pair<Int, Int>>): List<Pair<Int, Int>> {
@@ -34295,6 +34316,7 @@ object FreeSlotCalculator {
     fun firstFitStart(durationMinutes: Int, freeSlots: List<FreeSlot>): Int? =
         freeSlots.firstOrNull { it.durationMinutes >= durationMinutes }?.startMinute
 
+    private const val MINUTES_PER_DAY      = 24 * 60
     private const val DEFAULT_WINDOW_START = 9 * 60   // 09:00 — mirrors PlannerState's default
     private const val DEFAULT_WINDOW_END   = 21 * 60  // 21:00 — mirrors PlannerState's default
 }
@@ -34593,7 +34615,13 @@ object PlanStore {
         if (CheckmatePrefs.getString(KEY_LAST_EOD_CLEANUP_DAY, "") == key) return null
 
         val current = _todayTasks.value
-        val unresolved = current.filter { it.state != TaskState.DONE && it.state != TaskState.SKIPPED }
+        val unresolved = current.filter {
+            it.state != TaskState.DONE && it.state != TaskState.SKIPPED &&
+                // Ephemeral auto-generated daily Q-bank cards are regenerated fresh with
+                // live Testmate sessions by QbankDailyTaskManager each day; carrying yesterday's
+                // unsubmitted cards forward only stacks dead duplicates across days.
+                !(!it.isCustom && it.topic.startsWith("Q-bank (test prep):"))
+        }
         // Deliberately NOT persisted back to plan_<key> — see the BUGFIX note above. Today's
         // own record needs to keep its DONE/SKIPPED entries intact for getDayStatus/
         // getStreakDays to read correctly once this day becomes "yesterday".
