@@ -38,28 +38,45 @@ object FreeSlotCalculator {
     ): List<FreeSlot> {
         val windowStart = parseMinutesOrNull(studyStartTime) ?: DEFAULT_WINDOW_START
         val windowEnd   = parseMinutesOrNull(studyEndTime) ?: DEFAULT_WINDOW_END
-        if (windowEnd <= windowStart) return emptyList()
+        if (windowEnd == windowStart) return emptyList()
 
-        val blocked = blockedSlots
-            .mapNotNull { slot ->
-                val s = parseMinutesOrNull(slot.startTime) ?: return@mapNotNull null
-                val e = parseMinutesOrNull(slot.endTime) ?: return@mapNotNull null
-                if (e <= s) return@mapNotNull null
-                val clippedStart = s.coerceIn(windowStart, windowEnd)
-                val clippedEnd   = e.coerceIn(windowStart, windowEnd)
-                if (clippedEnd <= clippedStart) null else clippedStart to clippedEnd
+        // Overnight study windows (e.g. 10:00 -> 05:00) cover two contiguous parts of
+        // today's 24h clock: [00:00, windowEnd) and [windowStart, 24:00).
+        val baseWindows: List<FreeSlot> = if (windowEnd > windowStart) {
+            listOf(FreeSlot(windowStart, windowEnd))
+        } else {
+            buildList {
+                if (windowEnd > 0) add(FreeSlot(0, windowEnd))
+                if (windowStart < MINUTES_PER_DAY) add(FreeSlot(windowStart, MINUTES_PER_DAY))
             }
-            .sortedBy { it.first }
-            .let { mergeOverlapping(it) }
-
-        val free = mutableListOf<FreeSlot>()
-        var cursor = windowStart
-        for ((bStart, bEnd) in blocked) {
-            if (bStart > cursor) free.add(FreeSlot(cursor, bStart))
-            cursor = maxOf(cursor, bEnd)
         }
-        if (cursor < windowEnd) free.add(FreeSlot(cursor, windowEnd))
-        return free.filter { it.durationMinutes > 0 }
+
+        val blockedRanges = mutableListOf<Pair<Int, Int>>()
+        for (slot in blockedSlots) {
+            val s = parseMinutesOrNull(slot.startTime) ?: continue
+            val e = parseMinutesOrNull(slot.endTime) ?: continue
+            if (e == s) continue
+            if (e > s) {
+                blockedRanges.add(s to e)
+            } else {
+                // Overnight blocked slot wraps past midnight too.
+                if (e > 0) blockedRanges.add(0 to e)
+                if (s < MINUTES_PER_DAY) blockedRanges.add(s to MINUTES_PER_DAY)
+            }
+        }
+
+        return subtractOccupied(baseWindows, blockedRanges)
+    }
+
+    /** True when [start, end) fits inside the study window [windowStart, windowEnd),
+     *  supporting both daytime (ws < we) and overnight wrap-around (ws > we) windows. */
+    fun isWithinWindow(start: Int, end: Int, windowStart: Int, windowEnd: Int): Boolean {
+        if (windowEnd == windowStart) return false
+        return if (windowEnd > windowStart) {
+            start >= windowStart && end <= windowEnd
+        } else {
+            end <= windowEnd || start >= windowStart
+        }
     }
 
     private fun mergeOverlapping(ranges: List<Pair<Int, Int>>): List<Pair<Int, Int>> {
@@ -128,6 +145,7 @@ object FreeSlotCalculator {
     fun firstFitStart(durationMinutes: Int, freeSlots: List<FreeSlot>): Int? =
         freeSlots.firstOrNull { it.durationMinutes >= durationMinutes }?.startMinute
 
+    private const val MINUTES_PER_DAY      = 24 * 60
     private const val DEFAULT_WINDOW_START = 9 * 60   // 09:00 — mirrors PlannerState's default
     private const val DEFAULT_WINDOW_END   = 21 * 60  // 21:00 — mirrors PlannerState's default
 }

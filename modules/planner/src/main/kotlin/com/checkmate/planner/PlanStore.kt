@@ -290,7 +290,13 @@ object PlanStore {
         if (CheckmatePrefs.getString(KEY_LAST_EOD_CLEANUP_DAY, "") == key) return null
 
         val current = _todayTasks.value
-        val unresolved = current.filter { it.state != TaskState.DONE && it.state != TaskState.SKIPPED }
+        val unresolved = current.filter {
+            it.state != TaskState.DONE && it.state != TaskState.SKIPPED &&
+                // Ephemeral auto-generated daily Q-bank cards are regenerated fresh with
+                // live Testmate sessions by QbankDailyTaskManager each day; carrying yesterday's
+                // unsubmitted cards forward only stacks dead duplicates across days.
+                !(!it.isCustom && it.topic.startsWith("Q-bank (test prep):"))
+        }
         // Deliberately NOT persisted back to plan_<key> — see the BUGFIX note above. Today's
         // own record needs to keep its DONE/SKIPPED entries intact for getDayStatus/
         // getStreakDays to read correctly once this day becomes "yesterday".
