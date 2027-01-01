@@ -4375,6 +4375,7 @@ import com.checkmate.planner.PlanStore
 import com.checkmate.planner.intervention.GapTaskLedger
 import com.checkmate.planner.intervention.LearningInterventionOrchestrator
 import com.checkmate.planner.intervention.PolicyValidator
+import com.checkmate.planner.intervention.RetentionTaskLedger
 import com.checkmate.planner.model.StudyTask
 import com.checkmate.planner.model.TaskState
 import com.checkmate.planner.model.TaskType
@@ -4560,7 +4561,7 @@ object GatewayRequestSync {
         "schedule_task" -> decideScheduleTask(req)
         "update_task" -> decideUpdateTask(req)
         "delete_task" -> decideDeleteTask(req)
-        "batch_schedule" -> decideBatchSchedule(req)
+        "batch_schedule" -> decideBatchSchedule(context, req)
         "realign_schedule" -> decideRealignSchedule(req)
         "sync_now" -> decideSyncNow(context)
         "dismiss_task" -> Decision(
@@ -4577,25 +4578,119 @@ object GatewayRequestSync {
         if (due != null && due != LocalDate.now().toString()) {
             return Decision(false, "Checkmate only plans today; a task for $due can't be scheduled.", "UNSUPPORTED_DUE_DATE")
         }
-        if (p.optBoolean("dry_run", false) && p.optStr("task_type") != "study") {
-            return Decision(false, "dry_run is only supported for study tasks and schedule_task.", "DRY_RUN_UNSUPPORTED")
+        val taskType = p.optStr("task_type")
+        if (p.optBoolean("dry_run", false) && taskType != "study" && taskType != "retention" && taskType != "revision") {
+            return Decision(false, "dry_run is only supported for study, retention/revision, and schedule_task.", "DRY_RUN_UNSUPPORTED")
         }
-        if (p.optStr("task_type") == "study") return decideCreateStudyTask(req)
+        if (taskType == "study") return decideCreateStudyTask(req)
+        if (taskType == "retention" || taskType == "revision") return decideCreateRetentionTask(context, req)
         val minutes = if (p.has("target_questions") && !p.isNull("target_questions")) {
             (p.optInt("target_questions", 10) * MINUTES_PER_QUESTION)
                 .coerceIn(PolicyValidator.MIN_DURATION_MINUTES, MAX_TASK_MINUTES)
         } else {
             DEFAULT_REPAIR_MINUTES
         }
-        return when (val type = p.optStr("task_type")) {
+        return when (taskType) {
             "repair" -> runCandidate(context, p.optStr("chapter"), p.optStr("subject"), null, null, minutes, false, req.reason)
             "qbank_practice" -> runCandidate(context, p.optStr("chapter"), p.optStr("subject"), null, null, minutes, true, req.reason)
             else -> Decision(
                 false,
-                "Checkmate can't create '$type' tasks from outside the app; retention and revision checks are scheduled by its own engine.",
+                "Checkmate doesn't support creating '$taskType' tasks.",
                 "UNSUPPORTED_TASK_TYPE"
             )
         }
+    }
+
+    /**
+     * Directly schedules a REVISION task wired to a live Testmate RETENTION-pool session
+     * (1..50 questions, default 15). Bypasses auto-generation open-count caps while enforcing
+     * the same slot/time/overlap guards as study tasks, registers the task in
+     * [RetentionTaskLedger] so HomeScreen's Retention section + "Take test" button pick it up,
+     * and immediately triggers [RetentionCheckManager.createRetentionTestsIfNeeded].
+     */
+    private suspend fun decideCreateRetentionTask(context: Context, req: Pending): Decision {
+        val p = req.payload
+        val chapter = p.optStr("chapter") ?: return Decision(false, "A retention/revision task requires a chapter.", "MALFORMED")
+        val topicFilter = p.optStr("topic")
+        val targetQs = p.optInt("target_questions", 15).coerceIn(1, 50)
+        val minutes = if (p.has("duration_minutes") && !p.isNull("duration_minutes")) {
+            p.optInt("duration_minutes", targetQs)
+        } else {
+            targetQs.coerceIn(MIN_STUDY_MINUTES, MAX_STUDY_MINUTES)
+        }
+        if (minutes !in MIN_STUDY_MINUTES..MAX_STUDY_MINUTES) {
+            return Decision(false, "A retention task must be $MIN_STUDY_MINUTES-$MAX_STUDY_MINUTES minutes (got $minutes).", "DURATION_OUT_OF_RANGE")
+        }
+
+        val model = StudentModelBuilder.build(context)
+        val inChapter = model.concepts.values.filter { sameChapter(it.chapter, chapter) }
+        val matched = topicFilter?.let { w -> inChapter.firstOrNull { norm(it.topic) == norm(w) } }
+            ?: inChapter.minByOrNull { it.mastery }
+        val resolvedSubject = p.optStr("subject")
+            ?: inChapter.firstNotNullOfOrNull { it.subject?.takeIf { s -> s.isNotBlank() } }
+            ?: return Decision(false, "Checkmate can't tell which subject '$chapter' belongs to.", "SUBJECT_UNKNOWN")
+
+        val cardTitle = p.optStr("title")?.take(120) ?: "Retention: $chapter ($targetQs Qs)"
+        val today = PlanStore.getTodayTasksSnapshot_Sync()
+        val open = today.any {
+            it.state != TaskState.DONE && it.state != TaskState.SKIPPED &&
+                norm(it.subject) == norm(resolvedSubject) && norm(it.topic) == norm(cardTitle)
+        }
+        if (open) return Decision(false, "Today's plan already has an open retention task for $resolvedSubject: $cardTitle.", "ALREADY_PLANNED")
+
+        val force = p.optBoolean("force", false)
+        val requested = p.optStr("scheduled_start_time")
+        var forcedNote = ""
+        val start: String? = if (requested != null) {
+            slotProblem(requested, minutes, ignoreTaskId = null, force = force)?.let { return Decision(false, it.message, it.code) }
+            if (force) forcedNote = describeForce(requested, minutes, ignoreTaskId = null)
+            requested
+        } else {
+            firstFreeStartFromNow(minutes, ignoreTaskId = null)
+        }
+
+        if (p.optBoolean("dry_run", false)) {
+            val whereDry = when {
+                requested != null -> "at $requested"
+                start != null -> "at $start (first free slot)"
+                else -> "unscheduled"
+            }
+            return Decision(true, "Dry run OK: would add retention check $resolvedSubject: $cardTitle ($targetQs Qs, $minutes min) $whereDry.$forcedNote Nothing was changed.", "DRY_RUN_OK")
+        }
+
+        val task = StudyTask(
+            subject = resolvedSubject,
+            topic = cardTitle,
+            durationMinutes = minutes,
+            isCustom = true,
+            taskType = TaskType.REVISION,
+            scheduledStartTime = start,
+            rationale = "$AI_TASK_MARKER: ${req.reason}".take(300),
+            learningIntent = "SCHEDULE_RETENTION_TEST",
+            conceptId = matched?.conceptId,
+            targetedConceptIds = matched?.conceptId?.let { listOf(it) } ?: emptyList()
+        )
+        PlanStore.createTask(task)
+        RetentionTaskLedger.recordDirect(
+            taskId = task.id,
+            dayKey = PlanStore.currentDayKey(),
+            conceptId = matched?.conceptId,
+            subject = resolvedSubject,
+            chapter = matched?.chapter ?: chapter,
+            topic = topicFilter,
+            questionCount = targetQs
+        )
+        try {
+            RetentionCheckManager.createRetentionTestsIfNeeded(context)
+        } catch (e: Exception) {
+            Log.w(TAG, "createRetentionTestsIfNeeded after direct create failed: ${e.message}")
+        }
+        val where = when {
+            requested != null -> "at $requested"
+            start != null -> "at $start (first free slot)"
+            else -> "unscheduled"
+        }
+        return Decision(true, "Added retention check $resolvedSubject: $cardTitle ($targetQs Qs, $minutes min) $where.$forcedNote", "ALLOW", task.id)
     }
 
     // ── plain study tasks and rescheduling (phone-side guards, see class doc) ───────
@@ -4720,6 +4815,7 @@ object GatewayRequestSync {
         // Same release sequence as HomeViewModel.removeTask, so an outside delete behaves exactly like the student's own.
         GapTaskLedger.releaseIfActiveTask(task.id)
         QbankDailyTaskManager.releaseIfSessionTask(task.id)
+        RetentionTaskLedger.releaseIfTask(task.id)
         PlanStore.removeTask(task.id)
         return Decision(true, "Deleted ${task.subject}: ${task.topic} from today's plan.", "ALLOW", task.id)
     }
@@ -4779,7 +4875,16 @@ object GatewayRequestSync {
      * items (so two items can't claim the same slot), with the same rules as a single create / move.
      * Any failure rejects the whole batch and writes nothing; success is a single plan write.
      */
-    private fun decideBatchSchedule(req: Pending): Decision {
+    private data class PendingRetentionRecord(
+        val taskId: String,
+        val conceptId: String?,
+        val subject: String,
+        val chapter: String,
+        val topic: String?,
+        val questionCount: Int
+    )
+
+    private suspend fun decideBatchSchedule(context: Context, req: Pending): Decision {
         val p = req.payload
         val items = p.optJSONArray("items") ?: return Decision(false, "The request has no items.", "MALFORMED")
         if (items.length() < 1 || items.length() > MAX_BATCH_ITEMS) {
@@ -4789,6 +4894,8 @@ object GatewayRequestSync {
         var working: List<StudyTask> = PlanStore.getTodayTasksSnapshot_Sync()
         var created = 0
         var moved = 0
+        val pendingRetentions = mutableListOf<PendingRetentionRecord>()
+        var cachedModel: com.checkmate.learning.model.StudentModel? = null
 
         fun fail(i: Int, code: String, message: String) =
             Decision(false, "Batch rejected, nothing was applied. Item ${i + 1}: $message", code)
@@ -4831,6 +4938,64 @@ object GatewayRequestSync {
                     )
                     created += 1
                 }
+                "create_retention" -> {
+                    val chapter = item.optStr("chapter") ?: return fail(i, "MALFORMED", "no chapter.")
+                    val topicFilter = item.optStr("topic")
+                    val targetQs = item.optInt("target_questions", 15).coerceIn(1, 50)
+                    val minutes = if (item.has("duration_minutes") && !item.isNull("duration_minutes")) {
+                        item.optInt("duration_minutes", targetQs)
+                    } else {
+                        targetQs.coerceIn(MIN_STUDY_MINUTES, MAX_STUDY_MINUTES)
+                    }
+                    if (minutes !in MIN_STUDY_MINUTES..MAX_STUDY_MINUTES) {
+                        return fail(i, "DURATION_OUT_OF_RANGE", "a retention task must be $MIN_STUDY_MINUTES-$MAX_STUDY_MINUTES minutes (got $minutes).")
+                    }
+                    val model = cachedModel ?: StudentModelBuilder.build(context).also { cachedModel = it }
+                    val inChapter = model.concepts.values.filter { sameChapter(it.chapter, chapter) }
+                    val matched = topicFilter?.let { w -> inChapter.firstOrNull { norm(it.topic) == norm(w) } }
+                        ?: inChapter.minByOrNull { it.mastery }
+                    val subject = item.optStr("subject")
+                        ?: inChapter.firstNotNullOfOrNull { it.subject?.takeIf { s -> s.isNotBlank() } }
+                        ?: return fail(i, "SUBJECT_UNKNOWN", "Checkmate can't tell which subject '$chapter' belongs to.")
+                    val cardTitle = item.optStr("title")?.take(120) ?: "Retention: $chapter ($targetQs Qs)"
+                    if (working.any {
+                            it.state != TaskState.DONE && it.state != TaskState.SKIPPED &&
+                                norm(it.subject) == norm(subject) && norm(it.topic) == norm(cardTitle)
+                        }
+                    ) {
+                        return fail(i, "ALREADY_PLANNED", "the plan already has an open retention task for $subject: $cardTitle.")
+                    }
+                    val requested = item.optStr("scheduled_start_time")
+                    val start: String? = if (requested != null) {
+                        slotProblem(requested, minutes, ignoreTaskId = null, force = force, tasks = working)
+                            ?.let { return fail(i, it.code, it.message) }
+                        requested
+                    } else {
+                        firstFreeStartFromNow(minutes, ignoreTaskId = null, tasks = working)
+                    }
+                    val task = StudyTask(
+                        subject = subject,
+                        topic = cardTitle,
+                        durationMinutes = minutes,
+                        isCustom = true,
+                        taskType = TaskType.REVISION,
+                        scheduledStartTime = start,
+                        rationale = "$AI_TASK_MARKER: ${req.reason}".take(300),
+                        learningIntent = "SCHEDULE_RETENTION_TEST",
+                        conceptId = matched?.conceptId,
+                        targetedConceptIds = matched?.conceptId?.let { listOf(it) } ?: emptyList()
+                    )
+                    working = working + task
+                    pendingRetentions += PendingRetentionRecord(
+                        taskId = task.id,
+                        conceptId = matched?.conceptId,
+                        subject = subject,
+                        chapter = matched?.chapter ?: chapter,
+                        topic = topicFilter,
+                        questionCount = targetQs
+                    )
+                    created += 1
+                }
                 "move" -> {
                     val id = item.optStr("task_id") ?: return fail(i, "MALFORMED", "no task_id.")
                     val start = item.optStr("scheduled_start_time") ?: return fail(i, "MALFORMED", "no start time.")
@@ -4856,13 +5021,32 @@ object GatewayRequestSync {
                     working = working.map { if (it.id == id) it.copy(scheduledStartTime = start, durationMinutes = minutes) else it }
                     moved += 1
                 }
-                else -> return fail(i, "UNSUPPORTED_KIND", "op must be 'create' or 'move'.")
+                else -> return fail(i, "UNSUPPORTED_KIND", "op must be 'create', 'create_retention', or 'move'.")
             }
         }
 
         val summary = "$created added, $moved moved"
         if (dry) return Decision(true, "Dry run OK: batch would apply ($summary). Nothing was changed.", "DRY_RUN_OK")
         PlanStore.saveTodayTasks(working)
+        if (pendingRetentions.isNotEmpty()) {
+            val dayKey = PlanStore.currentDayKey()
+            pendingRetentions.forEach { r ->
+                RetentionTaskLedger.recordDirect(
+                    taskId = r.taskId,
+                    dayKey = dayKey,
+                    conceptId = r.conceptId,
+                    subject = r.subject,
+                    chapter = r.chapter,
+                    topic = r.topic,
+                    questionCount = r.questionCount
+                )
+            }
+            try {
+                RetentionCheckManager.createRetentionTestsIfNeeded(context)
+            } catch (e: Exception) {
+                Log.w(TAG, "createRetentionTestsIfNeeded after batch failed: ${e.message}")
+            }
+        }
         return Decision(true, "Batch applied ($summary).", "ALLOW")
     }
 
@@ -8899,16 +9083,16 @@ object RetentionCheckManager {
             val topic = session.topic?.takeIf { it != chapter }
 
             val interventionId = "retention-${session.taskId}"
+            val count = session.questionCount.coerceIn(1, 50)
 
             // BUGFIX (external-report pathway never wired): same gap as
             // GapTaskManager.createTargetedTestIfNeeded — a concept whose report was
             // imported as "External / not on Testmate" has no Testmate-side history, so
-            // the by-chapter lookup 422s. Sent capped at RETENTION_QUESTION_COUNT because
-            // the server ignores questionCount when external_questions is present, and a
-            // retention check is meant to stay a short probe. Empty = not an external
+            // the by-chapter lookup 422s. Sent capped at `count` because the server ignores
+            // questionCount when external_questions is present. Empty = not an external
             // concept, request unchanged.
             val externalQuestions = try {
-                GapTaskManager.loadExternalQuestions(context, chapter, topic, limit = RETENTION_QUESTION_COUNT)
+                GapTaskManager.loadExternalQuestions(context, chapter, topic, limit = count)
             } catch (e: Exception) {
                 DebugTrail.e(TAG, "loadExternalQuestions failed for taskId=${session.taskId}: ${e.message}", e)
                 emptyList()
@@ -8919,7 +9103,7 @@ object RetentionCheckManager {
                     interventionId = interventionId,
                     chapter = chapter,
                     topic = topic,
-                    questionCount = RETENTION_QUESTION_COUNT,
+                    questionCount = count,
                     pool = RETENTION_POOL,
                     externalQuestions = externalQuestions,
                     exam = exam
@@ -11184,6 +11368,9 @@ fun HomeScreen(navController: NavController, vm: HomeViewModel) {
         if (task.id == activeTaskId) activeSessionId
         else state.activeRetentionSessions[task.id] ?: state.activeQbankSessions[task.id]
 
+    fun isRetentionTask(task: StudyTask): Boolean =
+        task.learningIntent == "SCHEDULE_RETENTION_TEST" || state.activeRetentionSessions.containsKey(task.id)
+
     var showAddTaskDialog by remember { mutableStateOf(false) }
     var editingTask        by remember { mutableStateOf<StudyTask?>(null) }
     var schedulingTask      by remember { mutableStateOf<StudyTask?>(null) }
@@ -11217,10 +11404,21 @@ fun HomeScreen(navController: NavController, vm: HomeViewModel) {
                 item { ViewModeToggle(viewMode = viewMode, onChange = { viewMode = it }) }
 
                 if (viewMode == HomeViewMode.LIST) {
-                    items(state.tasks, key = { it.id }) { task ->
+                    val (retentionTasks, mainTasks) = state.tasks.partition { isRetentionTask(it) }
+                    if (retentionTasks.isNotEmpty() && mainTasks.isNotEmpty()) {
+                        item(key = "header_study_plan") {
+                            TaskSectionHeader(
+                                title = "STUDY PLAN",
+                                countText = "${mainTasks.count { it.state == TaskState.DONE }}/${mainTasks.size}",
+                                accent = AccentGreen
+                            )
+                        }
+                    }
+                    items(mainTasks, key = { it.id }) { task ->
                         TaskCard(
                             task           = task,
                             isActive       = state.activeTaskId == task.id,
+                            isRetention    = false,
                             showRepairTestButton = repairSessionFor(task) != null,
                             onOpenRepairTest      = { repairSessionFor(task)?.let { navController.navigate("test_web/$it") } },
                             onStart        = { vm.startTask(context, task) },
@@ -11233,11 +11431,39 @@ fun HomeScreen(navController: NavController, vm: HomeViewModel) {
                             onSchedule     = { schedulingTask = task }
                         )
                     }
+                    if (retentionTasks.isNotEmpty()) {
+                        item(key = "header_retention_checks") {
+                            val pendingCount = retentionTasks.count { it.state != TaskState.DONE && it.state != TaskState.SKIPPED }
+                            TaskSectionHeader(
+                                title = "RETENTION CHECKS",
+                                countText = if (pendingCount > 0) "$pendingCount due" else "All clear",
+                                accent = AccentAmber
+                            )
+                        }
+                        items(retentionTasks, key = { it.id }) { task ->
+                            TaskCard(
+                                task           = task,
+                                isActive       = state.activeTaskId == task.id,
+                                isRetention    = true,
+                                showRepairTestButton = repairSessionFor(task) != null,
+                                onOpenRepairTest      = { repairSessionFor(task)?.let { navController.navigate("test_web/$it") } },
+                                onStart        = { vm.startTask(context, task) },
+                                onDone         = { vm.requestCompletion(context, task) },
+                                onSkip         = { vm.markSkip(context, task) },
+                                onPause        = { vm.pauseTask(context, task) },
+                                onResume       = { vm.resumeTask(context, task) },
+                                onRemove       = { vm.removeTask(task) },
+                                onEditDuration = { editingTask = task },
+                                onSchedule     = { schedulingTask = task }
+                            )
+                        }
+                    }
                 } else {
                     item {
                         TimelineView(
                             tasks          = state.tasks,
                             activeTaskId   = state.activeTaskId,
+                            isRetentionTask = ::isRetentionTask,
                             repairSessionFor = ::repairSessionFor,
                             onOpenRepairTest  = { sessionId -> navController.navigate("test_web/$sessionId") },
                             onStart        = { vm.startTask(context, it) },
@@ -11377,9 +11603,56 @@ private fun ViewModeToggle(viewMode: HomeViewMode, onChange: (HomeViewMode) -> U
  * Start/Pause/Done/Skip work exactly the same as in LIST view.
  */
 @Composable
+private fun TaskSectionHeader(
+    title: String,
+    countText: String,
+    accent: Color
+) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(top = 6.dp, bottom = 2.dp),
+        horizontalArrangement = Arrangement.SpaceBetween,
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Box(
+                modifier = Modifier
+                    .size(6.dp)
+                    .clip(CircleShape)
+                    .background(accent)
+            )
+            Spacer(Modifier.width(8.dp))
+            Text(
+                text = title,
+                fontSize = 11.sp,
+                fontWeight = FontWeight.Bold,
+                letterSpacing = 1.5.sp,
+                color = accent,
+                fontFamily = FontFamily.Monospace
+            )
+        }
+        Surface(
+            shape = RoundedCornerShape(6.dp),
+            color = accent.copy(alpha = 0.14f)
+        ) {
+            Text(
+                text = countText,
+                fontSize = 10.sp,
+                fontWeight = FontWeight.SemiBold,
+                color = accent,
+                fontFamily = FontFamily.Monospace,
+                modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp)
+            )
+        }
+    }
+}
+
+@Composable
 private fun TimelineView(
     tasks:          List<StudyTask>,
     activeTaskId:   String?,
+    isRetentionTask: (StudyTask) -> Boolean,
     repairSessionFor: (StudyTask) -> String?,     // NEW (P0b) — see HomeScreen's own doc
     onOpenRepairTest: (String) -> Unit,             // NEW (P0b) — receives the sessionId to open
     onStart:        (StudyTask) -> Unit,
@@ -11393,13 +11666,16 @@ private fun TimelineView(
 ) {
     val scheduled   = tasks.filter { !it.scheduledStartTime.isNullOrBlank() }
         .sortedBy { FreeSlotCalculator.parseTimeOrNull(it.scheduledStartTime!!) ?: Int.MAX_VALUE }
-    val unscheduled = tasks.filter { it.scheduledStartTime.isNullOrBlank() }
+    val (unscheduledRetention, unscheduledOther) = tasks
+        .filter { it.scheduledStartTime.isNullOrBlank() }
+        .partition { isRetentionTask(it) }
 
     Column {
         scheduled.forEach { task ->
             TimelineRow(
                 task           = task,
                 isActive       = activeTaskId == task.id,
+                isRetention    = isRetentionTask(task),
                 showRepairTestButton = repairSessionFor(task) != null,
                 onOpenRepairTest      = { repairSessionFor(task)?.let(onOpenRepairTest) },
                 onStart        = { onStart(task) },
@@ -11412,8 +11688,37 @@ private fun TimelineView(
                 onSchedule     = { onSchedule(task) }
             )
         }
-        if (unscheduled.isNotEmpty()) {
+        if (unscheduledRetention.isNotEmpty()) {
             if (scheduled.isNotEmpty()) Spacer(Modifier.height(4.dp))
+            val pendingCount = unscheduledRetention.count { it.state != TaskState.DONE && it.state != TaskState.SKIPPED }
+            TaskSectionHeader(
+                title = "RETENTION CHECKS",
+                countText = if (pendingCount > 0) "$pendingCount due" else "All clear",
+                accent = AccentAmber
+            )
+            Spacer(Modifier.height(8.dp))
+            Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                unscheduledRetention.forEach { task ->
+                    TaskCard(
+                        task           = task,
+                        isActive       = activeTaskId == task.id,
+                        isRetention    = true,
+                        showRepairTestButton = repairSessionFor(task) != null,
+                        onOpenRepairTest      = { repairSessionFor(task)?.let(onOpenRepairTest) },
+                        onStart        = { onStart(task) },
+                        onDone         = { onDone(task) },
+                        onSkip         = { onSkip(task) },
+                        onPause        = { onPause(task) },
+                        onResume       = { onResume(task) },
+                        onRemove       = { onRemove(task) },
+                        onEditDuration = { onEditDuration(task) },
+                        onSchedule     = { onSchedule(task) }
+                    )
+                }
+            }
+        }
+        if (unscheduledOther.isNotEmpty()) {
+            if (scheduled.isNotEmpty() || unscheduledRetention.isNotEmpty()) Spacer(Modifier.height(10.dp))
             Text(
                 "UNSCHEDULED",
                 fontSize      = 11.sp,
@@ -11424,10 +11729,11 @@ private fun TimelineView(
                 modifier      = Modifier.padding(bottom = 8.dp)
             )
             Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                unscheduled.forEach { task ->
+                unscheduledOther.forEach { task ->
                     TaskCard(
                         task           = task,
                         isActive       = activeTaskId == task.id,
+                        isRetention    = false,
                         showRepairTestButton = repairSessionFor(task) != null,
                         onOpenRepairTest      = { repairSessionFor(task)?.let(onOpenRepairTest) },
                         onStart        = { onStart(task) },
@@ -11449,6 +11755,7 @@ private fun TimelineView(
 private fun TimelineRow(
     task:           StudyTask,
     isActive:       Boolean,
+    isRetention:    Boolean = false,
     showRepairTestButton: Boolean,      // NEW (P0b)
     onOpenRepairTest: () -> Unit,        // NEW (P0b)
     onStart:        () -> Unit,
@@ -11479,6 +11786,7 @@ private fun TimelineRow(
             TaskCard(
                 task           = task,
                 isActive       = isActive,
+                isRetention    = isRetention,
                 showRepairTestButton = showRepairTestButton,
                 onOpenRepairTest      = onOpenRepairTest,
                 onStart        = onStart,
@@ -12068,6 +12376,7 @@ private fun PsycheMessageCard(message: String) {
 private fun TaskCard(
     task:           StudyTask,
     isActive:       Boolean,
+    isRetention:    Boolean = false,
     showRepairTestButton: Boolean = false,   // NEW (P0b)
     onOpenRepairTest: () -> Unit = {},         // NEW (P0b)
     onStart:        () -> Unit,
@@ -12127,7 +12436,20 @@ private fun TaskCard(
                             )
                         }
                     }
-                    if (task.isCustom) {
+                    if (isRetention) {
+                        Surface(
+                            shape = RoundedCornerShape(4.dp),
+                            color = AccentAmber.copy(alpha = 0.16f)
+                        ) {
+                            Text(
+                                "RETENTION",
+                                fontSize   = 10.sp,
+                                color      = AccentAmber,
+                                fontWeight = FontWeight.Bold,
+                                modifier   = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                            )
+                        }
+                    } else if (task.isCustom) {
                         Surface(
                             shape = RoundedCornerShape(4.dp),
                             color = AccentBlue.copy(alpha = 0.15f)
@@ -12701,6 +13023,7 @@ class HomeViewModel : ViewModel() {
         if (task.state == TaskState.ACTIVE || task.state == TaskState.PAUSED) return
         GapTaskLedger.releaseIfActiveTask(task.id)
         QbankDailyTaskManager.releaseIfSessionTask(task.id)
+        RetentionTaskLedger.releaseIfTask(task.id)
         PlanStore.removeTask(task.id)
     }
 
@@ -38354,7 +38677,9 @@ object RetentionTaskLedger {
         val evidenceImported: Boolean = false,
         val createdAt: Long = System.currentTimeMillis(),
         /** True once the task was auto-marked DONE, so the clear never runs twice for a session. */
-        val cleared: Boolean = false
+        val cleared: Boolean = false,
+        /** Number of retention questions to pull from Testmate's RETENTION pool (default 10 for engine checks, 1..50 for AI-scheduled revision blocks). */
+        val questionCount: Int = 10
     )
 
     // Same reactive-change-signal shape as GapTaskLedger.version — CheckmatePrefs writes
@@ -38419,6 +38744,61 @@ object RetentionTaskLedger {
                 entry.topic?.let { put("topic", it) }
             }
         )
+    }
+
+    /**
+     * Direct registration for an AI-scheduled revision+retention task created through
+     * [com.checkmate.service.GatewayRequestSync]. Uses the same ledger, Testmate RETENTION
+     * session pipeline, evidence importer, and Leitner updates as engine-generated checks,
+     * while allowing a custom [questionCount] (1..50).
+     */
+    fun recordDirect(
+        taskId: String,
+        dayKey: String,
+        conceptId: String?,
+        subject: String?,
+        chapter: String,
+        topic: String?,
+        questionCount: Int = 10
+    ) {
+        val existing = all()
+        if (existing.any { it.taskId == taskId }) return
+        val cleanTopic = topic?.takeIf { it.isNotBlank() && !it.equals("null", ignoreCase = true) }
+        val count = questionCount.coerceIn(1, 50)
+        val entry = RetentionSession(
+            taskId = taskId,
+            dayKey = dayKey,
+            conceptId = conceptId,
+            subject = subject,
+            chapter = chapter,
+            topic = cleanTopic,
+            questionCount = count
+        )
+        save(existing + entry)
+        Log.d(TAG, "recordDirect: taskId=$taskId chapter=$chapter topic=$cleanTopic count=$count")
+        bumpVersion()
+        TelemetryClient.expect(
+            event = "RETENTION_CREATED", traceId = "retention-$taskId",
+            expect = "SESSION_STARTED", withinMs = 60_000L,
+            payload = JSONObject().apply {
+                put("task_id", taskId); put("day_key", dayKey); put("question_count", count)
+                entry.conceptId?.let { put("concept_id", it) }
+                entry.subject?.let { put("subject", it) }
+                entry.chapter?.let { put("chapter", it) }
+                entry.topic?.let { put("topic", it) }
+            }
+        )
+    }
+
+    /** Removes an unresolved retention ledger entry when its pending task is deleted. */
+    fun releaseIfTask(taskId: String) {
+        val existing = all()
+        val updated = existing.filterNot { it.taskId == taskId && !it.evidenceImported }
+        if (updated.size != existing.size) {
+            save(updated)
+            Log.d(TAG, "releaseIfTask: released unresolved retention session for taskId=$taskId")
+            bumpVersion()
+        }
     }
 
     /**
