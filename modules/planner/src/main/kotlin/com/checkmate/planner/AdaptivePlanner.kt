@@ -598,7 +598,8 @@ Rules:
             val (eh, em) = end.split(":").map { it.toInt() }
             val startMin = sh * 60 + sm
             val endMin   = eh * 60 + em
-            ((endMin - startMin) / 60f).coerceAtLeast(1f)
+            val spanMin  = if (endMin > startMin) endMin - startMin else (24 * 60 - startMin) + endMin
+            (spanMin / 60f).coerceIn(1f, 24f)
         } catch (_: Exception) { 8f }
     }
 }
