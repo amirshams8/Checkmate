@@ -13,6 +13,7 @@ import com.checkmate.planner.PlanStore
 import com.checkmate.planner.intervention.GapTaskLedger
 import com.checkmate.planner.intervention.LearningInterventionOrchestrator
 import com.checkmate.planner.intervention.PolicyValidator
+import com.checkmate.planner.intervention.RetentionTaskLedger
 import com.checkmate.planner.model.StudyTask
 import com.checkmate.planner.model.TaskState
 import com.checkmate.planner.model.TaskType
@@ -198,7 +199,7 @@ object GatewayRequestSync {
         "schedule_task" -> decideScheduleTask(req)
         "update_task" -> decideUpdateTask(req)
         "delete_task" -> decideDeleteTask(req)
-        "batch_schedule" -> decideBatchSchedule(req)
+        "batch_schedule" -> decideBatchSchedule(context, req)
         "realign_schedule" -> decideRealignSchedule(req)
         "sync_now" -> decideSyncNow(context)
         "dismiss_task" -> Decision(
@@ -215,25 +216,119 @@ object GatewayRequestSync {
         if (due != null && due != LocalDate.now().toString()) {
             return Decision(false, "Checkmate only plans today; a task for $due can't be scheduled.", "UNSUPPORTED_DUE_DATE")
         }
-        if (p.optBoolean("dry_run", false) && p.optStr("task_type") != "study") {
-            return Decision(false, "dry_run is only supported for study tasks and schedule_task.", "DRY_RUN_UNSUPPORTED")
+        val taskType = p.optStr("task_type")
+        if (p.optBoolean("dry_run", false) && taskType != "study" && taskType != "retention" && taskType != "revision") {
+            return Decision(false, "dry_run is only supported for study, retention/revision, and schedule_task.", "DRY_RUN_UNSUPPORTED")
         }
-        if (p.optStr("task_type") == "study") return decideCreateStudyTask(req)
+        if (taskType == "study") return decideCreateStudyTask(req)
+        if (taskType == "retention" || taskType == "revision") return decideCreateRetentionTask(context, req)
         val minutes = if (p.has("target_questions") && !p.isNull("target_questions")) {
             (p.optInt("target_questions", 10) * MINUTES_PER_QUESTION)
                 .coerceIn(PolicyValidator.MIN_DURATION_MINUTES, MAX_TASK_MINUTES)
         } else {
             DEFAULT_REPAIR_MINUTES
         }
-        return when (val type = p.optStr("task_type")) {
+        return when (taskType) {
             "repair" -> runCandidate(context, p.optStr("chapter"), p.optStr("subject"), null, null, minutes, false, req.reason)
             "qbank_practice" -> runCandidate(context, p.optStr("chapter"), p.optStr("subject"), null, null, minutes, true, req.reason)
             else -> Decision(
                 false,
-                "Checkmate can't create '$type' tasks from outside the app; retention and revision checks are scheduled by its own engine.",
+                "Checkmate doesn't support creating '$taskType' tasks.",
                 "UNSUPPORTED_TASK_TYPE"
             )
         }
+    }
+
+    /**
+     * Directly schedules a REVISION task wired to a live Testmate RETENTION-pool session
+     * (1..50 questions, default 15). Bypasses auto-generation open-count caps while enforcing
+     * the same slot/time/overlap guards as study tasks, registers the task in
+     * [RetentionTaskLedger] so HomeScreen's Retention section + "Take test" button pick it up,
+     * and immediately triggers [RetentionCheckManager.createRetentionTestsIfNeeded].
+     */
+    private suspend fun decideCreateRetentionTask(context: Context, req: Pending): Decision {
+        val p = req.payload
+        val chapter = p.optStr("chapter") ?: return Decision(false, "A retention/revision task requires a chapter.", "MALFORMED")
+        val topicFilter = p.optStr("topic")
+        val targetQs = p.optInt("target_questions", 15).coerceIn(1, 50)
+        val minutes = if (p.has("duration_minutes") && !p.isNull("duration_minutes")) {
+            p.optInt("duration_minutes", targetQs)
+        } else {
+            targetQs.coerceIn(MIN_STUDY_MINUTES, MAX_STUDY_MINUTES)
+        }
+        if (minutes !in MIN_STUDY_MINUTES..MAX_STUDY_MINUTES) {
+            return Decision(false, "A retention task must be $MIN_STUDY_MINUTES-$MAX_STUDY_MINUTES minutes (got $minutes).", "DURATION_OUT_OF_RANGE")
+        }
+
+        val model = StudentModelBuilder.build(context)
+        val inChapter = model.concepts.values.filter { sameChapter(it.chapter, chapter) }
+        val matched = topicFilter?.let { w -> inChapter.firstOrNull { norm(it.topic) == norm(w) } }
+            ?: inChapter.minByOrNull { it.mastery }
+        val resolvedSubject = p.optStr("subject")
+            ?: inChapter.firstNotNullOfOrNull { it.subject?.takeIf { s -> s.isNotBlank() } }
+            ?: return Decision(false, "Checkmate can't tell which subject '$chapter' belongs to.", "SUBJECT_UNKNOWN")
+
+        val cardTitle = p.optStr("title")?.take(120) ?: "Retention: $chapter ($targetQs Qs)"
+        val today = PlanStore.getTodayTasksSnapshot_Sync()
+        val open = today.any {
+            it.state != TaskState.DONE && it.state != TaskState.SKIPPED &&
+                norm(it.subject) == norm(resolvedSubject) && norm(it.topic) == norm(cardTitle)
+        }
+        if (open) return Decision(false, "Today's plan already has an open retention task for $resolvedSubject: $cardTitle.", "ALREADY_PLANNED")
+
+        val force = p.optBoolean("force", false)
+        val requested = p.optStr("scheduled_start_time")
+        var forcedNote = ""
+        val start: String? = if (requested != null) {
+            slotProblem(requested, minutes, ignoreTaskId = null, force = force)?.let { return Decision(false, it.message, it.code) }
+            if (force) forcedNote = describeForce(requested, minutes, ignoreTaskId = null)
+            requested
+        } else {
+            firstFreeStartFromNow(minutes, ignoreTaskId = null)
+        }
+
+        if (p.optBoolean("dry_run", false)) {
+            val whereDry = when {
+                requested != null -> "at $requested"
+                start != null -> "at $start (first free slot)"
+                else -> "unscheduled"
+            }
+            return Decision(true, "Dry run OK: would add retention check $resolvedSubject: $cardTitle ($targetQs Qs, $minutes min) $whereDry.$forcedNote Nothing was changed.", "DRY_RUN_OK")
+        }
+
+        val task = StudyTask(
+            subject = resolvedSubject,
+            topic = cardTitle,
+            durationMinutes = minutes,
+            isCustom = true,
+            taskType = TaskType.REVISION,
+            scheduledStartTime = start,
+            rationale = "$AI_TASK_MARKER: ${req.reason}".take(300),
+            learningIntent = "SCHEDULE_RETENTION_TEST",
+            conceptId = matched?.conceptId,
+            targetedConceptIds = matched?.conceptId?.let { listOf(it) } ?: emptyList()
+        )
+        PlanStore.createTask(task)
+        RetentionTaskLedger.recordDirect(
+            taskId = task.id,
+            dayKey = PlanStore.currentDayKey(),
+            conceptId = matched?.conceptId,
+            subject = resolvedSubject,
+            chapter = matched?.chapter ?: chapter,
+            topic = topicFilter,
+            questionCount = targetQs
+        )
+        try {
+            RetentionCheckManager.createRetentionTestsIfNeeded(context)
+        } catch (e: Exception) {
+            Log.w(TAG, "createRetentionTestsIfNeeded after direct create failed: ${e.message}")
+        }
+        val where = when {
+            requested != null -> "at $requested"
+            start != null -> "at $start (first free slot)"
+            else -> "unscheduled"
+        }
+        return Decision(true, "Added retention check $resolvedSubject: $cardTitle ($targetQs Qs, $minutes min) $where.$forcedNote", "ALLOW", task.id)
     }
 
     // ── plain study tasks and rescheduling (phone-side guards, see class doc) ───────
@@ -358,6 +453,7 @@ object GatewayRequestSync {
         // Same release sequence as HomeViewModel.removeTask, so an outside delete behaves exactly like the student's own.
         GapTaskLedger.releaseIfActiveTask(task.id)
         QbankDailyTaskManager.releaseIfSessionTask(task.id)
+        RetentionTaskLedger.releaseIfTask(task.id)
         PlanStore.removeTask(task.id)
         return Decision(true, "Deleted ${task.subject}: ${task.topic} from today's plan.", "ALLOW", task.id)
     }
@@ -417,7 +513,16 @@ object GatewayRequestSync {
      * items (so two items can't claim the same slot), with the same rules as a single create / move.
      * Any failure rejects the whole batch and writes nothing; success is a single plan write.
      */
-    private fun decideBatchSchedule(req: Pending): Decision {
+    private data class PendingRetentionRecord(
+        val taskId: String,
+        val conceptId: String?,
+        val subject: String,
+        val chapter: String,
+        val topic: String?,
+        val questionCount: Int
+    )
+
+    private suspend fun decideBatchSchedule(context: Context, req: Pending): Decision {
         val p = req.payload
         val items = p.optJSONArray("items") ?: return Decision(false, "The request has no items.", "MALFORMED")
         if (items.length() < 1 || items.length() > MAX_BATCH_ITEMS) {
@@ -427,6 +532,8 @@ object GatewayRequestSync {
         var working: List<StudyTask> = PlanStore.getTodayTasksSnapshot_Sync()
         var created = 0
         var moved = 0
+        val pendingRetentions = mutableListOf<PendingRetentionRecord>()
+        var cachedModel: com.checkmate.learning.model.StudentModel? = null
 
         fun fail(i: Int, code: String, message: String) =
             Decision(false, "Batch rejected, nothing was applied. Item ${i + 1}: $message", code)
@@ -469,6 +576,64 @@ object GatewayRequestSync {
                     )
                     created += 1
                 }
+                "create_retention" -> {
+                    val chapter = item.optStr("chapter") ?: return fail(i, "MALFORMED", "no chapter.")
+                    val topicFilter = item.optStr("topic")
+                    val targetQs = item.optInt("target_questions", 15).coerceIn(1, 50)
+                    val minutes = if (item.has("duration_minutes") && !item.isNull("duration_minutes")) {
+                        item.optInt("duration_minutes", targetQs)
+                    } else {
+                        targetQs.coerceIn(MIN_STUDY_MINUTES, MAX_STUDY_MINUTES)
+                    }
+                    if (minutes !in MIN_STUDY_MINUTES..MAX_STUDY_MINUTES) {
+                        return fail(i, "DURATION_OUT_OF_RANGE", "a retention task must be $MIN_STUDY_MINUTES-$MAX_STUDY_MINUTES minutes (got $minutes).")
+                    }
+                    val model = cachedModel ?: StudentModelBuilder.build(context).also { cachedModel = it }
+                    val inChapter = model.concepts.values.filter { sameChapter(it.chapter, chapter) }
+                    val matched = topicFilter?.let { w -> inChapter.firstOrNull { norm(it.topic) == norm(w) } }
+                        ?: inChapter.minByOrNull { it.mastery }
+                    val subject = item.optStr("subject")
+                        ?: inChapter.firstNotNullOfOrNull { it.subject?.takeIf { s -> s.isNotBlank() } }
+                        ?: return fail(i, "SUBJECT_UNKNOWN", "Checkmate can't tell which subject '$chapter' belongs to.")
+                    val cardTitle = item.optStr("title")?.take(120) ?: "Retention: $chapter ($targetQs Qs)"
+                    if (working.any {
+                            it.state != TaskState.DONE && it.state != TaskState.SKIPPED &&
+                                norm(it.subject) == norm(subject) && norm(it.topic) == norm(cardTitle)
+                        }
+                    ) {
+                        return fail(i, "ALREADY_PLANNED", "the plan already has an open retention task for $subject: $cardTitle.")
+                    }
+                    val requested = item.optStr("scheduled_start_time")
+                    val start: String? = if (requested != null) {
+                        slotProblem(requested, minutes, ignoreTaskId = null, force = force, tasks = working)
+                            ?.let { return fail(i, it.code, it.message) }
+                        requested
+                    } else {
+                        firstFreeStartFromNow(minutes, ignoreTaskId = null, tasks = working)
+                    }
+                    val task = StudyTask(
+                        subject = subject,
+                        topic = cardTitle,
+                        durationMinutes = minutes,
+                        isCustom = true,
+                        taskType = TaskType.REVISION,
+                        scheduledStartTime = start,
+                        rationale = "$AI_TASK_MARKER: ${req.reason}".take(300),
+                        learningIntent = "SCHEDULE_RETENTION_TEST",
+                        conceptId = matched?.conceptId,
+                        targetedConceptIds = matched?.conceptId?.let { listOf(it) } ?: emptyList()
+                    )
+                    working = working + task
+                    pendingRetentions += PendingRetentionRecord(
+                        taskId = task.id,
+                        conceptId = matched?.conceptId,
+                        subject = subject,
+                        chapter = matched?.chapter ?: chapter,
+                        topic = topicFilter,
+                        questionCount = targetQs
+                    )
+                    created += 1
+                }
                 "move" -> {
                     val id = item.optStr("task_id") ?: return fail(i, "MALFORMED", "no task_id.")
                     val start = item.optStr("scheduled_start_time") ?: return fail(i, "MALFORMED", "no start time.")
@@ -494,13 +659,32 @@ object GatewayRequestSync {
                     working = working.map { if (it.id == id) it.copy(scheduledStartTime = start, durationMinutes = minutes) else it }
                     moved += 1
                 }
-                else -> return fail(i, "UNSUPPORTED_KIND", "op must be 'create' or 'move'.")
+                else -> return fail(i, "UNSUPPORTED_KIND", "op must be 'create', 'create_retention', or 'move'.")
             }
         }
 
         val summary = "$created added, $moved moved"
         if (dry) return Decision(true, "Dry run OK: batch would apply ($summary). Nothing was changed.", "DRY_RUN_OK")
         PlanStore.saveTodayTasks(working)
+        if (pendingRetentions.isNotEmpty()) {
+            val dayKey = PlanStore.currentDayKey()
+            pendingRetentions.forEach { r ->
+                RetentionTaskLedger.recordDirect(
+                    taskId = r.taskId,
+                    dayKey = dayKey,
+                    conceptId = r.conceptId,
+                    subject = r.subject,
+                    chapter = r.chapter,
+                    topic = r.topic,
+                    questionCount = r.questionCount
+                )
+            }
+            try {
+                RetentionCheckManager.createRetentionTestsIfNeeded(context)
+            } catch (e: Exception) {
+                Log.w(TAG, "createRetentionTestsIfNeeded after batch failed: ${e.message}")
+            }
+        }
         return Decision(true, "Batch applied ($summary).", "ALLOW")
     }
 

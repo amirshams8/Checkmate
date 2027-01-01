@@ -98,7 +98,9 @@ object RetentionTaskLedger {
         val evidenceImported: Boolean = false,
         val createdAt: Long = System.currentTimeMillis(),
         /** True once the task was auto-marked DONE, so the clear never runs twice for a session. */
-        val cleared: Boolean = false
+        val cleared: Boolean = false,
+        /** Number of retention questions to pull from Testmate's RETENTION pool (default 10 for engine checks, 1..50 for AI-scheduled revision blocks). */
+        val questionCount: Int = 10
     )
 
     // Same reactive-change-signal shape as GapTaskLedger.version — CheckmatePrefs writes
@@ -163,6 +165,61 @@ object RetentionTaskLedger {
                 entry.topic?.let { put("topic", it) }
             }
         )
+    }
+
+    /**
+     * Direct registration for an AI-scheduled revision+retention task created through
+     * [com.checkmate.service.GatewayRequestSync]. Uses the same ledger, Testmate RETENTION
+     * session pipeline, evidence importer, and Leitner updates as engine-generated checks,
+     * while allowing a custom [questionCount] (1..50).
+     */
+    fun recordDirect(
+        taskId: String,
+        dayKey: String,
+        conceptId: String?,
+        subject: String?,
+        chapter: String,
+        topic: String?,
+        questionCount: Int = 10
+    ) {
+        val existing = all()
+        if (existing.any { it.taskId == taskId }) return
+        val cleanTopic = topic?.takeIf { it.isNotBlank() && !it.equals("null", ignoreCase = true) }
+        val count = questionCount.coerceIn(1, 50)
+        val entry = RetentionSession(
+            taskId = taskId,
+            dayKey = dayKey,
+            conceptId = conceptId,
+            subject = subject,
+            chapter = chapter,
+            topic = cleanTopic,
+            questionCount = count
+        )
+        save(existing + entry)
+        Log.d(TAG, "recordDirect: taskId=$taskId chapter=$chapter topic=$cleanTopic count=$count")
+        bumpVersion()
+        TelemetryClient.expect(
+            event = "RETENTION_CREATED", traceId = "retention-$taskId",
+            expect = "SESSION_STARTED", withinMs = 60_000L,
+            payload = JSONObject().apply {
+                put("task_id", taskId); put("day_key", dayKey); put("question_count", count)
+                entry.conceptId?.let { put("concept_id", it) }
+                entry.subject?.let { put("subject", it) }
+                entry.chapter?.let { put("chapter", it) }
+                entry.topic?.let { put("topic", it) }
+            }
+        )
+    }
+
+    /** Removes an unresolved retention ledger entry when its pending task is deleted. */
+    fun releaseIfTask(taskId: String) {
+        val existing = all()
+        val updated = existing.filterNot { it.taskId == taskId && !it.evidenceImported }
+        if (updated.size != existing.size) {
+            save(updated)
+            Log.d(TAG, "releaseIfTask: released unresolved retention session for taskId=$taskId")
+            bumpVersion()
+        }
     }
 
     /**

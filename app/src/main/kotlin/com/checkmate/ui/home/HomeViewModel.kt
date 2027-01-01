@@ -401,6 +401,7 @@ class HomeViewModel : ViewModel() {
         if (task.state == TaskState.ACTIVE || task.state == TaskState.PAUSED) return
         GapTaskLedger.releaseIfActiveTask(task.id)
         QbankDailyTaskManager.releaseIfSessionTask(task.id)
+        RetentionTaskLedger.releaseIfTask(task.id)
         PlanStore.removeTask(task.id)
     }
 

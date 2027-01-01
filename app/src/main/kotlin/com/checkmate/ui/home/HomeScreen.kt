@@ -100,6 +100,9 @@ fun HomeScreen(navController: NavController, vm: HomeViewModel) {
         if (task.id == activeTaskId) activeSessionId
         else state.activeRetentionSessions[task.id] ?: state.activeQbankSessions[task.id]
 
+    fun isRetentionTask(task: StudyTask): Boolean =
+        task.learningIntent == "SCHEDULE_RETENTION_TEST" || state.activeRetentionSessions.containsKey(task.id)
+
     var showAddTaskDialog by remember { mutableStateOf(false) }
     var editingTask        by remember { mutableStateOf<StudyTask?>(null) }
     var schedulingTask      by remember { mutableStateOf<StudyTask?>(null) }
@@ -134,10 +137,21 @@ fun HomeScreen(navController: NavController, vm: HomeViewModel) {
                 item { ViewModeToggle(viewMode = viewMode, onChange = { viewMode = it }) }
 
                 if (viewMode == HomeViewMode.LIST) {
-                    items(state.tasks, key = { it.id }) { task ->
+                    val (retentionTasks, mainTasks) = state.tasks.partition { isRetentionTask(it) }
+                    if (retentionTasks.isNotEmpty() && mainTasks.isNotEmpty()) {
+                        item(key = "header_study_plan") {
+                            TaskSectionHeader(
+                                title = "STUDY PLAN",
+                                countText = "${mainTasks.count { it.state == TaskState.DONE }}/${mainTasks.size}",
+                                accent = AccentGreen
+                            )
+                        }
+                    }
+                    items(mainTasks, key = { it.id }) { task ->
                         TaskCard(
                             task           = task,
                             isActive       = state.activeTaskId == task.id,
+                            isRetention    = false,
                             showRepairTestButton = repairSessionFor(task) != null,
                             onOpenRepairTest      = { repairSessionFor(task)?.let { navController.navigate("test_web/$it") } },
                             onStart        = { vm.startTask(context, task) },
@@ -150,11 +164,39 @@ fun HomeScreen(navController: NavController, vm: HomeViewModel) {
                             onSchedule     = { schedulingTask = task }
                         )
                     }
+                    if (retentionTasks.isNotEmpty()) {
+                        item(key = "header_retention_checks") {
+                            val pendingCount = retentionTasks.count { it.state != TaskState.DONE && it.state != TaskState.SKIPPED }
+                            TaskSectionHeader(
+                                title = "RETENTION CHECKS",
+                                countText = if (pendingCount > 0) "$pendingCount due" else "All clear",
+                                accent = AccentAmber
+                            )
+                        }
+                        items(retentionTasks, key = { it.id }) { task ->
+                            TaskCard(
+                                task           = task,
+                                isActive       = state.activeTaskId == task.id,
+                                isRetention    = true,
+                                showRepairTestButton = repairSessionFor(task) != null,
+                                onOpenRepairTest      = { repairSessionFor(task)?.let { navController.navigate("test_web/$it") } },
+                                onStart        = { vm.startTask(context, task) },
+                                onDone         = { vm.requestCompletion(context, task) },
+                                onSkip         = { vm.markSkip(context, task) },
+                                onPause        = { vm.pauseTask(context, task) },
+                                onResume       = { vm.resumeTask(context, task) },
+                                onRemove       = { vm.removeTask(task) },
+                                onEditDuration = { editingTask = task },
+                                onSchedule     = { schedulingTask = task }
+                            )
+                        }
+                    }
                 } else {
                     item {
                         TimelineView(
                             tasks          = state.tasks,
                             activeTaskId   = state.activeTaskId,
+                            isRetentionTask = ::isRetentionTask,
                             repairSessionFor = ::repairSessionFor,
                             onOpenRepairTest  = { sessionId -> navController.navigate("test_web/$sessionId") },
                             onStart        = { vm.startTask(context, it) },
@@ -294,9 +336,56 @@ private fun ViewModeToggle(viewMode: HomeViewMode, onChange: (HomeViewMode) -> U
  * Start/Pause/Done/Skip work exactly the same as in LIST view.
  */
 @Composable
+private fun TaskSectionHeader(
+    title: String,
+    countText: String,
+    accent: Color
+) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(top = 6.dp, bottom = 2.dp),
+        horizontalArrangement = Arrangement.SpaceBetween,
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Box(
+                modifier = Modifier
+                    .size(6.dp)
+                    .clip(CircleShape)
+                    .background(accent)
+            )
+            Spacer(Modifier.width(8.dp))
+            Text(
+                text = title,
+                fontSize = 11.sp,
+                fontWeight = FontWeight.Bold,
+                letterSpacing = 1.5.sp,
+                color = accent,
+                fontFamily = FontFamily.Monospace
+            )
+        }
+        Surface(
+            shape = RoundedCornerShape(6.dp),
+            color = accent.copy(alpha = 0.14f)
+        ) {
+            Text(
+                text = countText,
+                fontSize = 10.sp,
+                fontWeight = FontWeight.SemiBold,
+                color = accent,
+                fontFamily = FontFamily.Monospace,
+                modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp)
+            )
+        }
+    }
+}
+
+@Composable
 private fun TimelineView(
     tasks:          List<StudyTask>,
     activeTaskId:   String?,
+    isRetentionTask: (StudyTask) -> Boolean,
     repairSessionFor: (StudyTask) -> String?,     // NEW (P0b) — see HomeScreen's own doc
     onOpenRepairTest: (String) -> Unit,             // NEW (P0b) — receives the sessionId to open
     onStart:        (StudyTask) -> Unit,
@@ -310,13 +399,16 @@ private fun TimelineView(
 ) {
     val scheduled   = tasks.filter { !it.scheduledStartTime.isNullOrBlank() }
         .sortedBy { FreeSlotCalculator.parseTimeOrNull(it.scheduledStartTime!!) ?: Int.MAX_VALUE }
-    val unscheduled = tasks.filter { it.scheduledStartTime.isNullOrBlank() }
+    val (unscheduledRetention, unscheduledOther) = tasks
+        .filter { it.scheduledStartTime.isNullOrBlank() }
+        .partition { isRetentionTask(it) }
 
     Column {
         scheduled.forEach { task ->
             TimelineRow(
                 task           = task,
                 isActive       = activeTaskId == task.id,
+                isRetention    = isRetentionTask(task),
                 showRepairTestButton = repairSessionFor(task) != null,
                 onOpenRepairTest      = { repairSessionFor(task)?.let(onOpenRepairTest) },
                 onStart        = { onStart(task) },
@@ -329,8 +421,37 @@ private fun TimelineView(
                 onSchedule     = { onSchedule(task) }
             )
         }
-        if (unscheduled.isNotEmpty()) {
+        if (unscheduledRetention.isNotEmpty()) {
             if (scheduled.isNotEmpty()) Spacer(Modifier.height(4.dp))
+            val pendingCount = unscheduledRetention.count { it.state != TaskState.DONE && it.state != TaskState.SKIPPED }
+            TaskSectionHeader(
+                title = "RETENTION CHECKS",
+                countText = if (pendingCount > 0) "$pendingCount due" else "All clear",
+                accent = AccentAmber
+            )
+            Spacer(Modifier.height(8.dp))
+            Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                unscheduledRetention.forEach { task ->
+                    TaskCard(
+                        task           = task,
+                        isActive       = activeTaskId == task.id,
+                        isRetention    = true,
+                        showRepairTestButton = repairSessionFor(task) != null,
+                        onOpenRepairTest      = { repairSessionFor(task)?.let(onOpenRepairTest) },
+                        onStart        = { onStart(task) },
+                        onDone         = { onDone(task) },
+                        onSkip         = { onSkip(task) },
+                        onPause        = { onPause(task) },
+                        onResume       = { onResume(task) },
+                        onRemove       = { onRemove(task) },
+                        onEditDuration = { onEditDuration(task) },
+                        onSchedule     = { onSchedule(task) }
+                    )
+                }
+            }
+        }
+        if (unscheduledOther.isNotEmpty()) {
+            if (scheduled.isNotEmpty() || unscheduledRetention.isNotEmpty()) Spacer(Modifier.height(10.dp))
             Text(
                 "UNSCHEDULED",
                 fontSize      = 11.sp,
@@ -341,10 +462,11 @@ private fun TimelineView(
                 modifier      = Modifier.padding(bottom = 8.dp)
             )
             Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                unscheduled.forEach { task ->
+                unscheduledOther.forEach { task ->
                     TaskCard(
                         task           = task,
                         isActive       = activeTaskId == task.id,
+                        isRetention    = false,
                         showRepairTestButton = repairSessionFor(task) != null,
                         onOpenRepairTest      = { repairSessionFor(task)?.let(onOpenRepairTest) },
                         onStart        = { onStart(task) },
@@ -366,6 +488,7 @@ private fun TimelineView(
 private fun TimelineRow(
     task:           StudyTask,
     isActive:       Boolean,
+    isRetention:    Boolean = false,
     showRepairTestButton: Boolean,      // NEW (P0b)
     onOpenRepairTest: () -> Unit,        // NEW (P0b)
     onStart:        () -> Unit,
@@ -396,6 +519,7 @@ private fun TimelineRow(
             TaskCard(
                 task           = task,
                 isActive       = isActive,
+                isRetention    = isRetention,
                 showRepairTestButton = showRepairTestButton,
                 onOpenRepairTest      = onOpenRepairTest,
                 onStart        = onStart,
@@ -994,6 +1118,7 @@ private fun PsycheMessageCard(message: String) {
 private fun TaskCard(
     task:           StudyTask,
     isActive:       Boolean,
+    isRetention:    Boolean = false,
     showRepairTestButton: Boolean = false,   // NEW (P0b)
     onOpenRepairTest: () -> Unit = {},         // NEW (P0b)
     onStart:        () -> Unit,
@@ -1053,7 +1178,20 @@ private fun TaskCard(
                             )
                         }
                     }
-                    if (task.isCustom) {
+                    if (isRetention) {
+                        Surface(
+                            shape = RoundedCornerShape(4.dp),
+                            color = AccentAmber.copy(alpha = 0.16f)
+                        ) {
+                            Text(
+                                "RETENTION",
+                                fontSize   = 10.sp,
+                                color      = AccentAmber,
+                                fontWeight = FontWeight.Bold,
+                                modifier   = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                            )
+                        }
+                    } else if (task.isCustom) {
                         Surface(
                             shape = RoundedCornerShape(4.dp),
                             color = AccentBlue.copy(alpha = 0.15f)
