@@ -203,16 +203,16 @@ object RetentionCheckManager {
             val topic = session.topic?.takeIf { it != chapter }
 
             val interventionId = "retention-${session.taskId}"
+            val count = session.questionCount.coerceIn(1, 50)
 
             // BUGFIX (external-report pathway never wired): same gap as
             // GapTaskManager.createTargetedTestIfNeeded — a concept whose report was
             // imported as "External / not on Testmate" has no Testmate-side history, so
-            // the by-chapter lookup 422s. Sent capped at RETENTION_QUESTION_COUNT because
-            // the server ignores questionCount when external_questions is present, and a
-            // retention check is meant to stay a short probe. Empty = not an external
+            // the by-chapter lookup 422s. Sent capped at `count` because the server ignores
+            // questionCount when external_questions is present. Empty = not an external
             // concept, request unchanged.
             val externalQuestions = try {
-                GapTaskManager.loadExternalQuestions(context, chapter, topic, limit = RETENTION_QUESTION_COUNT)
+                GapTaskManager.loadExternalQuestions(context, chapter, topic, limit = count)
             } catch (e: Exception) {
                 DebugTrail.e(TAG, "loadExternalQuestions failed for taskId=${session.taskId}: ${e.message}", e)
                 emptyList()
@@ -223,7 +223,7 @@ object RetentionCheckManager {
                     interventionId = interventionId,
                     chapter = chapter,
                     topic = topic,
-                    questionCount = RETENTION_QUESTION_COUNT,
+                    questionCount = count,
                     pool = RETENTION_POOL,
                     externalQuestions = externalQuestions,
                     exam = exam
