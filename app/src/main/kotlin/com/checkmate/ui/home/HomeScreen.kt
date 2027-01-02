@@ -267,7 +267,7 @@ fun HomeScreen(navController: NavController, vm: HomeViewModel) {
     if (showSleepDialog) {
         AlertDialog(
             onDismissRequest = { showSleepDialog = false },
-            containerColor   = CardDark,
+            containerColor   = BgCard,
             title = {
                 Text("End study day?", color = White90, fontWeight = FontWeight.Bold)
             },
