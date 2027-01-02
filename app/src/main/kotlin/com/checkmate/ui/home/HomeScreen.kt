@@ -104,11 +104,15 @@ fun HomeScreen(navController: NavController, vm: HomeViewModel) {
         task.learningIntent == "SCHEDULE_RETENTION_TEST" || state.activeRetentionSessions.containsKey(task.id)
 
     var showAddTaskDialog by remember { mutableStateOf(false) }
+    var showSleepDialog   by remember { mutableStateOf(false) }
     var editingTask        by remember { mutableStateOf<StudyTask?>(null) }
     var schedulingTask      by remember { mutableStateOf<StudyTask?>(null) }
     var viewMode            by remember { mutableStateOf(HomeViewMode.LIST) }
 
-    LaunchedEffect(Unit) { vm.syncQpGateOnOpen(context) }
+    LaunchedEffect(Unit) {
+        vm.syncQpGateOnOpen(context)
+        vm.checkWakeupRollover(context)
+    }
 
     Box(modifier = Modifier.fillMaxSize().background(BgDark)) {
         LazyColumn(
@@ -125,7 +129,8 @@ fun HomeScreen(navController: NavController, vm: HomeViewModel) {
                     syncing          = state.syncing,
                     onSync           = { vm.syncNow() },
                     checkingGapTask  = state.checkingGapTask,
-                    onCheckGapTask   = { vm.forceCheckGapTask(context) }
+                    onCheckGapTask   = { vm.forceCheckGapTask(context) },
+                    onSleepRollover  = { showSleepDialog = true }
                 )
             }
             item { DayProgressBar(completed = state.completedToday, total = state.tasks.size) }
@@ -255,6 +260,39 @@ fun HomeScreen(navController: NavController, vm: HomeViewModel) {
             onConfirm = { subject, topic, duration, taskType ->
                 vm.addCustomTask(context, subject, topic, duration, taskType)
                 showAddTaskDialog = false
+            }
+        )
+    }
+
+    if (showSleepDialog) {
+        AlertDialog(
+            onDismissRequest = { showSleepDialog = false },
+            containerColor   = CardDark,
+            title = {
+                Text("End study day?", color = White90, fontWeight = FontWeight.Bold)
+            },
+            text = {
+                Text(
+                    "Archives completed tasks for today's streak, carries unfinished custom/repair/retention tasks into your next study day, and syncs across devices.",
+                    color = White60,
+                    fontSize = 14.sp
+                )
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        vm.rolloverDay(context)
+                        showSleepDialog = false
+                    },
+                    colors = ButtonDefaults.buttonColors(containerColor = AccentGreen)
+                ) {
+                    Text("Sleep & Reset", fontWeight = FontWeight.Bold, color = Color.Black)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showSleepDialog = false }) {
+                    Text("Cancel", color = White60)
+                }
             }
         )
     }
@@ -1081,7 +1119,8 @@ private fun HomeHeader(
     // the sync icon, which only shows once Task Sync is enabled) since every install has
     // gap-repair tasks in play regardless of sync setup.
     checkingGapTask: Boolean = false,
-    onCheckGapTask:  () -> Unit = {}
+    onCheckGapTask:  () -> Unit = {},
+    onSleepRollover: () -> Unit = {}
 ) {
     Row(
         modifier              = Modifier.fillMaxWidth(),
@@ -1093,6 +1132,9 @@ private fun HomeHeader(
             Text("$completedCount of $totalCount tasks done", fontSize = 14.sp, color = White60)
         }
         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            IconButton(onClick = onSleepRollover, modifier = Modifier.size(32.dp)) {
+                Icon(Icons.Default.NightsStay, contentDescription = "End study day / sleep", tint = White60, modifier = Modifier.size(18.dp))
+            }
             // BUGFIX (repair tasks not generating every day): manual "check now" for the
             // gap-repair pipeline — see this function's own param doc and
             // GapTaskManager.forceGenerateNow's doc for why the automatic loop can miss a

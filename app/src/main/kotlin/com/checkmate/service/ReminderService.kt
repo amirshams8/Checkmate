@@ -78,6 +78,7 @@ class ReminderService : Service() {
                     if (e is CancellationException) throw e
                     DebugTrail.e(TAG, "step 'cleanupCompletedIfDue' failed: ${e.message}", e)
                 }
+                step("SleepRolloverManager.wakeupCheck") { SleepRolloverManager.checkWakeupRolloverIfNeeded(applicationContext) }
                 step("checkPendingTasks") { checkPendingTasks() }
                 // Mentor v2 (spec 3.2): idle check-in — appends to Mentor chat + notifies if
                 // nothing's been started by the configured hour. No-ops after the first fire
