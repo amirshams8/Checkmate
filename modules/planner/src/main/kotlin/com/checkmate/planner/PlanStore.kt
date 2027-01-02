@@ -30,13 +30,119 @@ object PlanStore {
     private val _todayTasks = MutableStateFlow<List<StudyTask>>(emptyList())
     val todayTasks: StateFlow<List<StudyTask>> = _todayTasks.asStateFlow()
 
+    private const val KEY_ACTIVE_DAY = "plan_active_day_key"
+    private const val KEY_ACTIVE_DAY_STARTED_AT = "plan_active_day_started_at"
+
+    @Volatile
+    private var loadedDayKey: String = ""
+
+    data class RolloverResult(
+        val oldDayKey: String,
+        val newDayKey: String,
+        val archivedDoneCount: Int,
+        val carriedPendingCount: Int,
+        val tasks: List<StudyTask>,
+        val updatedAt: Long
+    )
+
     init { reload() }
 
+    /**
+     * Ensures [_todayTasks] reflects [activeDayKey] (sleep-based study day, falling back to
+     * calendar day). Fixes the midnight stale-cache bug where a singleton kept alive across
+     * day boundaries wrote yesterday's DONE tasks into the new day's plan.
+     */
+    @Synchronized
+    fun ensureCurrentDayLoaded() {
+        val key = activeDayKey()
+        if (loadedDayKey != key) {
+            val saved = CheckmatePrefs.getString("plan_$key", null)
+            _todayTasks.value = saved?.let {
+                try { json.decodeFromString(it) } catch (_: Exception) { emptyList() }
+            } ?: emptyList()
+            loadedDayKey = key
+        }
+    }
+
     private fun reload() {
-        val saved = CheckmatePrefs.getString("plan_${todayKey()}", null)
-        _todayTasks.value = saved?.let {
-            try { json.decodeFromString(it) } catch (_: Exception) { emptyList() }
-        } ?: emptyList()
+        loadedDayKey = ""
+        ensureCurrentDayLoaded()
+    }
+
+    fun getActiveDayStartedAt(): Long {
+        activeDayKey()
+        return CheckmatePrefs.getLong(KEY_ACTIVE_DAY_STARTED_AT, 0L)
+    }
+
+    /**
+     * Closes the current study day intact (preserving DONE/SKIPPED for streaks & consistency),
+     * carries forward unfinished custom/repair/retention tasks (never stale auto Q-bank cards),
+     * and opens a fresh active study day key.
+     */
+    @Synchronized
+    fun rolloverDay(reason: String = "manual", carryUnfinished: Boolean = true): RolloverResult {
+        ensureCurrentDayLoaded()
+        val oldKey = activeDayKey()
+        val current = _todayTasks.value
+        val doneCount = current.count { it.state == TaskState.DONE }
+
+        val carried = if (carryUnfinished) {
+            current.filter {
+                it.state != TaskState.DONE && it.state != TaskState.SKIPPED &&
+                    !(!it.isCustom && it.topic.startsWith("Q-bank (test prep):"))
+            }.map { t ->
+                if (t.state == TaskState.ACTIVE || t.state == TaskState.PAUSED) {
+                    t.copy(state = TaskState.PENDING, pausedAt = null)
+                } else t
+            }
+        } else emptyList()
+
+        val newKey = nextStudyDayKey(oldKey)
+        val existingNew = loadDay(newKey)
+        val existingIds = existingNew.map { it.id }.toSet()
+        val merged = existingNew + carried.filterNot { it.id in existingIds }
+
+        val now = System.currentTimeMillis()
+        CheckmatePrefs.putString(KEY_ACTIVE_DAY, newKey)
+        CheckmatePrefs.putLong(KEY_ACTIVE_DAY_STARTED_AT, now)
+        CheckmatePrefs.putString("plan_$newKey", json.encodeToString(merged))
+        CheckmatePrefs.putLong("tasks_updated_at_$newKey", now)
+        loadedDayKey = newKey
+        _todayTasks.value = merged
+        return RolloverResult(
+            oldDayKey = oldKey,
+            newDayKey = newKey,
+            archivedDoneCount = doneCount,
+            carriedPendingCount = carried.size,
+            tasks = merged,
+            updatedAt = now
+        )
+    }
+
+    /**
+     * Adopts a newer study day rolled over on another synced device (e.g. OnePlus -> Tab).
+     * Leaves local archived day untouched and switches active pointer + task list atomically.
+     */
+    @Synchronized
+    fun adoptRemoteDay(remoteDayKey: String, remoteTasks: List<StudyTask>, remoteUpdatedAt: Long) {
+        if (remoteDayKey.isBlank()) return
+        CheckmatePrefs.putString(KEY_ACTIVE_DAY, remoteDayKey)
+        CheckmatePrefs.putLong(KEY_ACTIVE_DAY_STARTED_AT, remoteUpdatedAt)
+        CheckmatePrefs.putString("plan_$remoteDayKey", json.encodeToString(remoteTasks))
+        CheckmatePrefs.putLong("tasks_updated_at_$remoteDayKey", remoteUpdatedAt)
+        loadedDayKey = remoteDayKey
+        _todayTasks.value = remoteTasks
+    }
+
+    private fun nextStudyDayKey(oldKey: String): String {
+        val calKey = calendarTodayKey()
+        val base = oldKey.substringBefore("_s")
+        return if (base != calKey) {
+            calKey
+        } else {
+            val prevIdx = oldKey.substringAfter("_s", "0").toIntOrNull() ?: 0
+            "${calKey}_s${prevIdx + 1}"
+        }
     }
 
     fun saveTodayTasks(tasks: List<StudyTask>) = persist(tasks)
@@ -50,7 +156,10 @@ object PlanStore {
      * GuardianNotifier WhatsApp + Telegram reporting automatically — no separate
      * code path needed anywhere downstream.
      */
-    fun addCustomTask(task: StudyTask) = persist(_todayTasks.value + task)
+    fun addCustomTask(task: StudyTask) {
+        ensureCurrentDayLoaded()
+        persist(_todayTasks.value + task)
+    }
 
     /**
      * Upgrade Blueprint Phase 2.4/2.5 (P0a) — appends a single LearningDecisionEngine-
@@ -66,10 +175,16 @@ object PlanStore {
      * Caller is expected to have already run this through TaskEscrow + PolicyValidator —
      * PlanStore itself has no opinion on validity, same as addCustomTask/saveTodayTasks.
      */
-    fun createTask(task: StudyTask) = persist(_todayTasks.value + task)
+    fun createTask(task: StudyTask) {
+        ensureCurrentDayLoaded()
+        persist(_todayTasks.value + task)
+    }
 
     /** Removes a single task by id (used to let a student delete a custom task they added by mistake). */
-    fun removeTask(taskId: String) = persist(_todayTasks.value.filterNot { it.id == taskId })
+    fun removeTask(taskId: String) {
+        ensureCurrentDayLoaded()
+        persist(_todayTasks.value.filterNot { it.id == taskId })
+    }
 
     /** Edits the planned duration of a single task — used for custom-task duration editing. */
     fun updateTaskDuration(taskId: String, durationMinutes: Int) = updateTask(taskId) {
@@ -185,6 +300,7 @@ object PlanStore {
     }
 
     private fun updateTask(taskId: String, block: (StudyTask) -> StudyTask) {
+        ensureCurrentDayLoaded()
         persist(_todayTasks.value.map { if (it.id == taskId) block(it) else it })
     }
 
@@ -197,23 +313,29 @@ object PlanStore {
      * this module stays local-storage-only, same as before.
      */
     private fun persist(tasks: List<StudyTask>) {
-        val key = todayKey()
+        val key = activeDayKey()
         CheckmatePrefs.putString("plan_$key", json.encodeToString(tasks))
         CheckmatePrefs.putLong("tasks_updated_at_$key", System.currentTimeMillis())
+        loadedDayKey = key
         _todayTasks.value = tasks
     }
 
     /** Epoch ms today's plan was last locally modified — used by TaskSyncManager to decide push vs. pull. */
-    fun getLastUpdatedAt(): Long = CheckmatePrefs.getLong("tasks_updated_at_${todayKey()}", 0L)
+    fun getLastUpdatedAt(): Long = CheckmatePrefs.getLong("tasks_updated_at_${activeDayKey()}", 0L)
 
-    /** Public day key (e.g. "2026_224") — exposed so TaskSyncManager's payloads use the exact same
-     *  day boundary PlanStore itself uses, instead of re-deriving it and risking drift. */
-    fun currentDayKey(): String = todayKey()
+    /** Public active study-day key (e.g. "2027_2" or "2027_2_s1" after a same-day sleep rollover). */
+    fun currentDayKey(): String = activeDayKey()
 
-    suspend fun getTodayTasksSnapshot(): List<StudyTask> = _todayTasks.value
+    suspend fun getTodayTasksSnapshot(): List<StudyTask> {
+        ensureCurrentDayLoaded()
+        return _todayTasks.value
+    }
 
     // Synchronous version for BroadcastReceiver context (no coroutine scope available)
-    fun getTodayTasksSnapshot_Sync(): List<StudyTask> = _todayTasks.value
+    fun getTodayTasksSnapshot_Sync(): List<StudyTask> {
+        ensureCurrentDayLoaded()
+        return _todayTasks.value
+    }
 
     fun getTodayCompletionPercent(): Int {
         val t = _todayTasks.value
@@ -282,54 +404,21 @@ object PlanStore {
      * write finishes leaves the guard unclaimed and the next tick retries safely instead of
      * silently giving up.
      */
+    /**
+     * Superseded by hybrid sleep-day rollover ([rolloverDay] via MCP/UI + wake-up AFK fallback).
+     * Keeping this method ensures callers remain source-compatible while refreshing any
+     * stale in-memory day cache without creating 9 PM phantom carry-forward duplicates.
+     */
     fun cleanupCompletedIfDue(): CarryForwardPush? {
-        val cal = Calendar.getInstance()
-        if (cal.get(Calendar.HOUR_OF_DAY) < EOD_CLEAR_HOUR) return null
-
-        val key = todayKey()
-        if (CheckmatePrefs.getString(KEY_LAST_EOD_CLEANUP_DAY, "") == key) return null
-
-        val current = _todayTasks.value
-        val unresolved = current.filter {
-            it.state != TaskState.DONE && it.state != TaskState.SKIPPED &&
-                // Ephemeral auto-generated daily Q-bank cards are regenerated fresh with
-                // live Testmate sessions by QbankDailyTaskManager each day; carrying yesterday's
-                // unsubmitted cards forward only stacks dead duplicates across days.
-                !(!it.isCustom && it.topic.startsWith("Q-bank (test prep):"))
-        }
-        // Deliberately NOT persisted back to plan_<key> — see the BUGFIX note above. Today's
-        // own record needs to keep its DONE/SKIPPED entries intact for getDayStatus/
-        // getStreakDays to read correctly once this day becomes "yesterday".
-
-        if (unresolved.isEmpty()) {
-            CheckmatePrefs.putString(KEY_LAST_EOD_CLEANUP_DAY, key)
-            return null
-        }
-
-        val tomorrowCal = (cal.clone() as Calendar).apply { add(Calendar.DAY_OF_YEAR, 1) }
-        val tomorrowKey = keyForDay(tomorrowCal)
-        val existingTomorrow = loadDay(tomorrowKey)
-        val existingIds = existingTomorrow.map { it.id }.toSet()
-        val carried = unresolved.filterNot { it.id in existingIds }
-        if (carried.isEmpty()) {
-            CheckmatePrefs.putString(KEY_LAST_EOD_CLEANUP_DAY, key)
-            return null
-        }
-
-        val merged = existingTomorrow + carried
-        val stamp = System.currentTimeMillis()
-        CheckmatePrefs.putString("plan_$tomorrowKey", json.encodeToString(merged))
-        CheckmatePrefs.putLong("tasks_updated_at_$tomorrowKey", stamp)
-        CheckmatePrefs.putString(KEY_LAST_EOD_CLEANUP_DAY, key)
-        return CarryForwardPush(tomorrowKey, merged, stamp)
+        ensureCurrentDayLoaded()
+        return null
     }
 
     fun getStreakDays(): Int {
         var streak = 0
         val cal = Calendar.getInstance()
         for (i in 0..30) {
-            val saved = CheckmatePrefs.getString("plan_${keyForDay(cal)}", null) ?: break
-            val tasks = try { json.decodeFromString<List<StudyTask>>(saved) } catch (_: Exception) { break }
+            val tasks = loadCalendarDayTasks(cal)
             if (tasks.isEmpty() || tasks.none { it.state == TaskState.DONE }) break
             streak++
             cal.add(Calendar.DAY_OF_YEAR, -1)
@@ -355,7 +444,7 @@ object PlanStore {
                 cal.get(Calendar.DAY_OF_YEAR) > today.get(Calendar.DAY_OF_YEAR))
         if (isFuture) return DayStudyStatus.FUTURE
 
-        val tasks = loadDay(keyForDay(cal))
+        val tasks = loadCalendarDayTasks(cal)
         if (tasks.isEmpty()) return DayStudyStatus.MISSED // no tasks in plan == no study
         val done = tasks.count { it.state == TaskState.DONE }
         return when {
@@ -419,7 +508,7 @@ object PlanStore {
         val days = listOf("Mon","Tue","Wed","Thu","Fri","Sat","Sun")
         val result = mutableListOf<Pair<String, Int>>()
         repeat(7) { i ->
-            val tasks = loadDay(keyForDay(cal))
+            val tasks = loadCalendarDayTasks(cal)
             val pct = if (tasks.isEmpty()) 0 else tasks.count { it.state == TaskState.DONE } * 100 / tasks.size
             result.add(0, Pair(days[6 - i], pct))
             cal.add(Calendar.DAY_OF_YEAR, -1)
@@ -469,7 +558,33 @@ object PlanStore {
         return try { json.decodeFromString(s) } catch (_: Exception) { emptyList() }
     }
 
-    private fun todayKey() = keyForDay(Calendar.getInstance())
+    /** Loads all sleep-day slices stored under one calendar day (base key + any _s1.._s5 rollovers). */
+    private fun loadCalendarDayTasks(cal: Calendar): List<StudyTask> {
+        val base = keyForDay(cal)
+        val all = mutableListOf<StudyTask>()
+        all += loadDay(base)
+        for (i in 1..5) {
+            val slice = loadDay("${base}_s$i")
+            if (slice.isEmpty()) break
+            all += slice
+        }
+        return all
+    }
+
+    private fun calendarTodayKey(): String = keyForDay(Calendar.getInstance())
+
+    private fun activeDayKey(): String {
+        val stored = CheckmatePrefs.getString(KEY_ACTIVE_DAY, null)?.trim()
+        if (!stored.isNullOrBlank()) return stored
+        val initial = calendarTodayKey()
+        CheckmatePrefs.putString(KEY_ACTIVE_DAY, initial)
+        if (CheckmatePrefs.getLong(KEY_ACTIVE_DAY_STARTED_AT, 0L) <= 0L) {
+            CheckmatePrefs.putLong(KEY_ACTIVE_DAY_STARTED_AT, System.currentTimeMillis())
+        }
+        return initial
+    }
+
+    private fun todayKey() = activeDayKey()
 
     /**
      * Gap-task escalation pass: was `private`, now exposed alongside [loadDay] — same
