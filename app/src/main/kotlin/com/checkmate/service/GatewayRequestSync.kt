@@ -201,7 +201,12 @@ object GatewayRequestSync {
         "delete_task" -> decideDeleteTask(req)
         "batch_schedule" -> decideBatchSchedule(context, req)
         "realign_schedule" -> decideRealignSchedule(req)
-        "sync_now" -> decideSyncNow(context)
+        "rollover_day" -> decideRolloverDay(context, req)
+        "sync_now" -> if (req.reason.trim().startsWith("[ROLLOVER_DAY]") || req.payload.optBoolean("rollover_day", false)) {
+            decideRolloverDay(context, req)
+        } else {
+            decideSyncNow(context)
+        }
         "dismiss_task" -> Decision(
             false,
             "Checkmate does not allow tasks to be dismissed from outside the app.",
@@ -788,6 +793,25 @@ object GatewayRequestSync {
             GatewaySync.PushResult.SKIPPED_NOT_CONFIGURED -> Decision(false, "The phone has no Testmate URL/token configured.", "SYNC_NOT_CONFIGURED")
             else -> Decision(false, "Some snapshots could not be pushed (network or server error).", "SYNC_FAILED")
         }
+
+    /** Hybrid sleep-day rollover triggered via MCP ("I'm sleeping" / [ROLLOVER_DAY]). */
+    private suspend fun decideRolloverDay(context: Context, req: Pending): Decision {
+        if (req.payload.optBoolean("dry_run", false)) {
+            val cur = PlanStore.getTodayTasksSnapshot_Sync()
+            val done = cur.count { it.state == TaskState.DONE }
+            val pending = cur.count {
+                it.state != TaskState.DONE && it.state != TaskState.SKIPPED &&
+                    !(!it.isCustom && it.topic.startsWith("Q-bank (test prep):"))
+            }
+            return Decision(true, "Dry run OK: would close ${PlanStore.currentDayKey()} (archive $done DONE, carry $pending unfinished). Nothing was changed.", "DRY_RUN_OK")
+        }
+        val res = SleepRolloverManager.performManualRollover(context, reason = "mcp_sleep")
+        return Decision(
+            true,
+            "Rolled over study day ${res.oldDayKey} -> ${res.newDayKey} (archived ${res.archivedDoneCount} DONE, carried ${res.carriedPendingCount} unfinished, synced to peer).",
+            "ALLOW"
+        )
+    }
 
     private fun nowMinute(): Int {
         val c = Calendar.getInstance()
