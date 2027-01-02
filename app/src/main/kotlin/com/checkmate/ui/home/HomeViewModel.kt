@@ -158,6 +158,21 @@ class HomeViewModel : ViewModel() {
         }.start()
     }
 
+    /** Hybrid sleep-day rollover: 1-tap "End Day / Sleep" button in HomeHeader. */
+    fun rolloverDay(context: Context) {
+        viewModelScope.launch {
+            runCatching { com.checkmate.service.SleepRolloverManager.performManualRollover(context, reason = "ui_sleep") }
+            _state.update { it.copy(streakDays = PlanStore.getStreakDays()) }
+        }
+    }
+
+    /** Wake-up AFK fallback check triggered when HomeScreen enters foreground. */
+    fun checkWakeupRollover(context: Context) {
+        viewModelScope.launch {
+            runCatching { com.checkmate.service.SleepRolloverManager.checkWakeupRolloverIfNeeded(context) }
+        }
+    }
+
     /**
      * Manual override for HomeHeader's "Check for repair task" icon — see
      * [GapTaskManager.forceGenerateNow]'s own doc for why this exists (background loop

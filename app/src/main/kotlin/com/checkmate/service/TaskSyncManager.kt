@@ -92,11 +92,11 @@ object TaskSyncManager {
     }
 
     /**
-     * Fetches the other device's synced tasks and returns them ONLY if they're for
-     * today and strictly newer than localUpdatedAt — otherwise returns null and the
-     * caller leaves today's plan untouched. Must be called from a background thread.
+     * Fetches the other device's synced plan metadata + tasks.
      */
-    fun pullTasksIfNewer(localUpdatedAt: Long): List<StudyTask>? {
+    data class RemotePlan(val dayKey: String, val updatedAt: Long, val tasks: List<StudyTask>)
+
+    fun fetchRemotePlan(): RemotePlan? {
         val code = syncCode() ?: return null
         return try {
             val request = Request.Builder().url("$TASKS_URL?code=$code").get().build()
@@ -108,16 +108,38 @@ object TaskSyncManager {
             val obj = JSONObject(bodyStr)
             val remoteDayKey    = obj.optString("dayKey", "")
             val remoteUpdatedAt = obj.optLong("updatedAt", 0L)
-            // Different day (or worker has nothing yet) — never splice it onto today's plan.
-            if (remoteDayKey != PlanStore.currentDayKey()) return null
-            // Local copy is already the same age or newer — nothing to pull.
-            if (remoteUpdatedAt <= localUpdatedAt) return null
+            if (remoteDayKey.isBlank() || remoteUpdatedAt <= 0L) return null
 
             val tasksArr = obj.optJSONArray("tasks") ?: return null
-            json.decodeFromString<List<StudyTask>>(tasksArr.toString())
+            val tasks = json.decodeFromString<List<StudyTask>>(tasksArr.toString())
+            RemotePlan(remoteDayKey, remoteUpdatedAt, tasks)
         } catch (e: Exception) {
-            Log.w(TAG, "pullTasksIfNewer exception: ${e.message}")
+            Log.w(TAG, "fetchRemotePlan exception: ${e.message}")
             null
         }
+    }
+
+    /** Returns the latest remote sync timestamp across devices, or null if unavailable. */
+    fun peekRemoteUpdatedAt(): Long? = fetchRemotePlan()?.updatedAt
+
+    /**
+     * Fetches the other device's synced tasks.
+     * - Same active day & strictly newer: returns the remote list so caller saves it.
+     * - Different day rolled over MORE RECENTLY than local active day started: adopts the
+     *   remote study day directly in [PlanStore] (hybrid sleep-day sync across OnePlus + Tab)
+     *   and returns null so caller doesn't overwrite the remote timestamp.
+     */
+    fun pullTasksIfNewer(localUpdatedAt: Long): List<StudyTask>? {
+        val remote = fetchRemotePlan() ?: return null
+        val localDayKey = PlanStore.currentDayKey()
+        if (remote.dayKey != localDayKey) {
+            if (remote.updatedAt > PlanStore.getActiveDayStartedAt() && remote.updatedAt > localUpdatedAt) {
+                Log.d(TAG, "pullTasksIfNewer: adopting remote rolled-over day ${remote.dayKey} (local=$localDayKey)")
+                PlanStore.adoptRemoteDay(remote.dayKey, remote.tasks, remote.updatedAt)
+            }
+            return null
+        }
+        if (remote.updatedAt <= localUpdatedAt) return null
+        return remote.tasks
     }
 }
