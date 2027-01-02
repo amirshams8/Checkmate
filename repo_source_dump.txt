@@ -52,6 +52,7 @@ FILE TREE (SELECTED FOLDERS)
 │   │   │   │   │   │   │   ├── ReminderService.kt
 │   │   │   │   │   │   │   ├── RetentionCheckManager.kt
 │   │   │   │   │   │   │   ├── ScreenCaptureManager.kt
+│   │   │   │   │   │   │   ├── SleepRolloverManager.kt
 │   │   │   │   │   │   │   ├── StatusReporter.kt
 │   │   │   │   │   │   │   ├── StudyStateSyncManager.kt
 │   │   │   │   │   │   │   ├── TargetedTestEvidenceImporter.kt
@@ -4563,7 +4564,12 @@ object GatewayRequestSync {
         "delete_task" -> decideDeleteTask(req)
         "batch_schedule" -> decideBatchSchedule(context, req)
         "realign_schedule" -> decideRealignSchedule(req)
-        "sync_now" -> decideSyncNow(context)
+        "rollover_day" -> decideRolloverDay(context, req)
+        "sync_now" -> if (req.reason.trim().startsWith("[ROLLOVER_DAY]") || req.payload.optBoolean("rollover_day", false)) {
+            decideRolloverDay(context, req)
+        } else {
+            decideSyncNow(context)
+        }
         "dismiss_task" -> Decision(
             false,
             "Checkmate does not allow tasks to be dismissed from outside the app.",
@@ -5146,6 +5152,25 @@ object GatewayRequestSync {
             GatewaySync.PushResult.SKIPPED_NOT_CONFIGURED -> Decision(false, "The phone has no Testmate URL/token configured.", "SYNC_NOT_CONFIGURED")
             else -> Decision(false, "Some snapshots could not be pushed (network or server error).", "SYNC_FAILED")
         }
+
+    /** Hybrid sleep-day rollover triggered via MCP ("I'm sleeping" / [ROLLOVER_DAY]). */
+    private suspend fun decideRolloverDay(context: Context, req: Pending): Decision {
+        if (req.payload.optBoolean("dry_run", false)) {
+            val cur = PlanStore.getTodayTasksSnapshot_Sync()
+            val done = cur.count { it.state == TaskState.DONE }
+            val pending = cur.count {
+                it.state != TaskState.DONE && it.state != TaskState.SKIPPED &&
+                    !(!it.isCustom && it.topic.startsWith("Q-bank (test prep):"))
+            }
+            return Decision(true, "Dry run OK: would close ${PlanStore.currentDayKey()} (archive $done DONE, carry $pending unfinished). Nothing was changed.", "DRY_RUN_OK")
+        }
+        val res = SleepRolloverManager.performManualRollover(context, reason = "mcp_sleep")
+        return Decision(
+            true,
+            "Rolled over study day ${res.oldDayKey} -> ${res.newDayKey} (archived ${res.archivedDoneCount} DONE, carried ${res.carriedPendingCount} unfinished, synced to peer).",
+            "ALLOW"
+        )
+    }
 
     private fun nowMinute(): Int {
         val c = Calendar.getInstance()
@@ -8755,6 +8780,7 @@ class ReminderService : Service() {
                     if (e is CancellationException) throw e
                     DebugTrail.e(TAG, "step 'cleanupCompletedIfDue' failed: ${e.message}", e)
                 }
+                step("SleepRolloverManager.wakeupCheck") { SleepRolloverManager.checkWakeupRolloverIfNeeded(applicationContext) }
                 step("checkPendingTasks") { checkPendingTasks() }
                 // Mentor v2 (spec 3.2): idle check-in — appends to Mentor chat + notifies if
                 // nothing's been started by the configured hour. No-ops after the first fire
@@ -9486,6 +9512,162 @@ object ScreenCaptureManager {
 }
 
 
+//===== FILE: app/src/main/kotlin/com/checkmate/service/SleepRolloverManager.kt =====
+package com.checkmate.service
+
+import android.content.Context
+import android.os.PowerManager
+import com.checkmate.core.CheckmatePrefs
+import com.checkmate.core.DebugTrail
+import com.checkmate.planner.PlanStore
+import com.checkmate.testmate.TestmateApi
+import com.checkmate.testmate.TestmateDailyTargetOutcome
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+
+/**
+ * SleepRolloverManager — Checkmate-only Hybrid Sleep-Day Rollover.
+ *
+ * Primary trigger:
+ *   - Explicit MCP request ("I'm sleeping" -> [performManualRollover]) or 1-tap UI button
+ *     in HomeHeader. Closes the current study day intact, carries unfinished custom/repair/
+ *     retention tasks forward, flips [PlanStore] to a fresh day key, and syncs to the other
+ *     device via [TaskSyncManager] + [GatewaySync].
+ *
+ * Fallback trigger (wake-up AFK check):
+ *   - Runs ONLY when the screen is interactive (wake-up / app open / active 15-min tick),
+ *     never while asleep. Auto-rolls over only if ALL 4 guards pass:
+ *       1. Local device was idle >= 4.5 hours since last recorded interactive heartbeat.
+ *       2. At least 12 hours have elapsed since the current study day started (no nap resets).
+ *       3. Synced peer device has no task updates within the last 4.5 hours (and did not
+ *          already roll over to a newer day — if it did, [TaskSyncManager.pullTasksIfNewer]
+ *          adopts that day instead).
+ *       4. Zero new Testmate question completions occurred during the idle window (protects
+ *          against offline/other-device studying).
+ */
+object SleepRolloverManager {
+
+    private const val TAG = "SleepRolloverManager"
+    private const val KEY_LAST_ACTIVE_AT = "sleep_rollover_last_active_at"
+    private const val KEY_LAST_TESTMATE_COMPLETED = "sleep_rollover_last_tm_completed"
+
+    private const val MIN_AFK_MS = 270L * 60L * 1000L          // 4.5 hours
+    private const val MIN_DAY_AGE_MS = 12L * 3600L * 1000L     // 12 hours cooldown
+
+    private fun isScreenInteractive(context: Context): Boolean = try {
+        val pm = context.getSystemService(Context.POWER_SERVICE) as? PowerManager
+        pm?.isInteractive ?: true
+    } catch (_: Exception) {
+        true
+    }
+
+    /**
+     * Performs an explicit day rollover (MCP "I'm sleeping" or HomeHeader Moon button),
+     * pushes the fresh day to [TaskSyncManager] so OnePlus + Tab flip together, and pushes
+     * fresh snapshots to the MCP gateway.
+     */
+    suspend fun performManualRollover(context: Context, reason: String = "manual"): PlanStore.RolloverResult {
+        val res = PlanStore.rolloverDay(reason = reason, carryUnfinished = true)
+        val now = System.currentTimeMillis()
+        CheckmatePrefs.putLong(KEY_LAST_ACTIVE_AT, now)
+        DebugTrail.d(
+            TAG,
+            "performManualRollover($reason): ${res.oldDayKey} -> ${res.newDayKey} " +
+                "(archivedDone=${res.archivedDoneCount}, carried=${res.carriedPendingCount})"
+        )
+        withContext(Dispatchers.IO) {
+            runCatching { TaskSyncManager.pushTasks(res.tasks, res.newDayKey, res.updatedAt) }
+            runCatching {
+                val target = (TestmateApi.fetchDailyTarget() as? TestmateDailyTargetOutcome.Success)?.target
+                if (target != null) {
+                    CheckmatePrefs.putInt(KEY_LAST_TESTMATE_COMPLETED, target.completedQuestions)
+                }
+            }
+            runCatching { GatewaySync.pushAll(context) }
+        }
+        return res
+    }
+
+    /**
+     * Wake-up AFK fallback check. Safe to call from ReminderService (every 15 min) and
+     * HomeViewModel (on app open). No-ops while screen is off so it never resets mid-sleep.
+     */
+    suspend fun checkWakeupRolloverIfNeeded(context: Context) {
+        PlanStore.ensureCurrentDayLoaded()
+        if (!isScreenInteractive(context)) return
+
+        val now = System.currentTimeMillis()
+        val prevActiveAt = CheckmatePrefs.getLong(KEY_LAST_ACTIVE_AT, 0L)
+        CheckmatePrefs.putLong(KEY_LAST_ACTIVE_AT, now)
+
+        if (prevActiveAt <= 0L) {
+            // First run on this install — seed Testmate baseline and exit.
+            seedTestmateBaseline()
+            return
+        }
+
+        val localIdleMs = now - prevActiveAt
+        if (localIdleMs < MIN_AFK_MS) return
+
+        val dayAgeMs = now - PlanStore.getActiveDayStartedAt()
+        if (dayAgeMs < MIN_DAY_AGE_MS) {
+            DebugTrail.d(TAG, "wakeup check: localIdle=${localIdleMs / 60000}m but dayAge=${dayAgeMs / 60000}m < 12h — skip")
+            return
+        }
+
+        // First pull from TaskSyncManager: if the peer device already rolled over, adopt it.
+        val beforeKey = PlanStore.currentDayKey()
+        val remoteUpdatedAt = withContext(Dispatchers.IO) {
+            if (TaskSyncManager.isEnabled()) {
+                val pulled = TaskSyncManager.pullTasksIfNewer(PlanStore.getLastUpdatedAt())
+                if (pulled != null) PlanStore.saveTodayTasks(pulled)
+                TaskSyncManager.peekRemoteUpdatedAt()
+            } else null
+        }
+        if (PlanStore.currentDayKey() != beforeKey) {
+            DebugTrail.d(TAG, "wakeup check: adopted peer rollover $beforeKey -> ${PlanStore.currentDayKey()}")
+            seedTestmateBaseline()
+            return
+        }
+
+        if (remoteUpdatedAt != null && (now - remoteUpdatedAt) < MIN_AFK_MS) {
+            DebugTrail.d(TAG, "wakeup check: peer device active ${(now - remoteUpdatedAt) / 60000}m ago — skip")
+            return
+        }
+
+        // Guard 4: verify zero new Testmate completions happened during the idle window.
+        val lastKnownCompleted = CheckmatePrefs.getInt(KEY_LAST_TESTMATE_COMPLETED, -1)
+        val liveCompleted = withContext(Dispatchers.IO) {
+            (TestmateApi.fetchDailyTarget() as? TestmateDailyTargetOutcome.Success)?.target?.completedQuestions
+        }
+        if (liveCompleted != null) {
+            CheckmatePrefs.putInt(KEY_LAST_TESTMATE_COMPLETED, liveCompleted)
+            if (lastKnownCompleted >= 0 && liveCompleted > lastKnownCompleted) {
+                DebugTrail.d(
+                    TAG,
+                    "wakeup check: Testmate completed grew $lastKnownCompleted -> $liveCompleted during idle — skip"
+                )
+                return
+            }
+        }
+
+        DebugTrail.d(TAG, "wakeup check: ALL guards passed (idle=${localIdleMs / 60000}m, dayAge=${dayAgeMs / 60000}m) -> auto-rollover")
+        performManualRollover(context, reason = "afk_wakeup")
+    }
+
+    private suspend fun seedTestmateBaseline() {
+        withContext(Dispatchers.IO) {
+            runCatching {
+                val target = (TestmateApi.fetchDailyTarget() as? TestmateDailyTargetOutcome.Success)?.target
+                if (target != null) {
+                    CheckmatePrefs.putInt(KEY_LAST_TESTMATE_COMPLETED, target.completedQuestions)
+                }
+            }
+        }
+    }
+}
+
+
 //===== FILE: app/src/main/kotlin/com/checkmate/service/StatusReporter.kt =====
 package com.checkmate.service
 
@@ -10126,11 +10308,11 @@ object TaskSyncManager {
     }
 
     /**
-     * Fetches the other device's synced tasks and returns them ONLY if they're for
-     * today and strictly newer than localUpdatedAt — otherwise returns null and the
-     * caller leaves today's plan untouched. Must be called from a background thread.
+     * Fetches the other device's synced plan metadata + tasks.
      */
-    fun pullTasksIfNewer(localUpdatedAt: Long): List<StudyTask>? {
+    data class RemotePlan(val dayKey: String, val updatedAt: Long, val tasks: List<StudyTask>)
+
+    fun fetchRemotePlan(): RemotePlan? {
         val code = syncCode() ?: return null
         return try {
             val request = Request.Builder().url("$TASKS_URL?code=$code").get().build()
@@ -10142,17 +10324,39 @@ object TaskSyncManager {
             val obj = JSONObject(bodyStr)
             val remoteDayKey    = obj.optString("dayKey", "")
             val remoteUpdatedAt = obj.optLong("updatedAt", 0L)
-            // Different day (or worker has nothing yet) — never splice it onto today's plan.
-            if (remoteDayKey != PlanStore.currentDayKey()) return null
-            // Local copy is already the same age or newer — nothing to pull.
-            if (remoteUpdatedAt <= localUpdatedAt) return null
+            if (remoteDayKey.isBlank() || remoteUpdatedAt <= 0L) return null
 
             val tasksArr = obj.optJSONArray("tasks") ?: return null
-            json.decodeFromString<List<StudyTask>>(tasksArr.toString())
+            val tasks = json.decodeFromString<List<StudyTask>>(tasksArr.toString())
+            RemotePlan(remoteDayKey, remoteUpdatedAt, tasks)
         } catch (e: Exception) {
-            Log.w(TAG, "pullTasksIfNewer exception: ${e.message}")
+            Log.w(TAG, "fetchRemotePlan exception: ${e.message}")
             null
         }
+    }
+
+    /** Returns the latest remote sync timestamp across devices, or null if unavailable. */
+    fun peekRemoteUpdatedAt(): Long? = fetchRemotePlan()?.updatedAt
+
+    /**
+     * Fetches the other device's synced tasks.
+     * - Same active day & strictly newer: returns the remote list so caller saves it.
+     * - Different day rolled over MORE RECENTLY than local active day started: adopts the
+     *   remote study day directly in [PlanStore] (hybrid sleep-day sync across OnePlus + Tab)
+     *   and returns null so caller doesn't overwrite the remote timestamp.
+     */
+    fun pullTasksIfNewer(localUpdatedAt: Long): List<StudyTask>? {
+        val remote = fetchRemotePlan() ?: return null
+        val localDayKey = PlanStore.currentDayKey()
+        if (remote.dayKey != localDayKey) {
+            if (remote.updatedAt > PlanStore.getActiveDayStartedAt() && remote.updatedAt > localUpdatedAt) {
+                Log.d(TAG, "pullTasksIfNewer: adopting remote rolled-over day ${remote.dayKey} (local=$localDayKey)")
+                PlanStore.adoptRemoteDay(remote.dayKey, remote.tasks, remote.updatedAt)
+            }
+            return null
+        }
+        if (remote.updatedAt <= localUpdatedAt) return null
+        return remote.tasks
     }
 }
 
@@ -11375,9 +11579,14 @@ fun HomeScreen(navController: NavController, vm: HomeViewModel) {
         task.learningIntent == "SCHEDULE_RETENTION_TEST" || state.activeRetentionSessions.containsKey(task.id)
 
     var showAddTaskDialog by remember { mutableStateOf(false) }
+    var showSleepDialog   by remember { mutableStateOf(false) }
     var editingTask        by remember { mutableStateOf<StudyTask?>(null) }
     var schedulingTask      by remember { mutableStateOf<StudyTask?>(null) }
     var viewMode            by remember { mutableStateOf(HomeViewMode.LIST) }
+
+    LaunchedEffect(Unit) {
+        vm.checkWakeupRollover(context)
+    }
 
     Box(modifier = Modifier.fillMaxSize().background(BgDark)) {
         LazyColumn(
@@ -11394,7 +11603,8 @@ fun HomeScreen(navController: NavController, vm: HomeViewModel) {
                     syncing          = state.syncing,
                     onSync           = { vm.syncNow() },
                     checkingGapTask  = state.checkingGapTask,
-                    onCheckGapTask   = { vm.forceCheckGapTask(context) }
+                    onCheckGapTask   = { vm.forceCheckGapTask(context) },
+                    onSleepRollover  = { showSleepDialog = true }
                 )
             }
             item { DayProgressBar(completed = state.completedToday, total = state.tasks.size) }
@@ -11513,6 +11723,39 @@ fun HomeScreen(navController: NavController, vm: HomeViewModel) {
             onConfirm = { subject, topic, duration, taskType ->
                 vm.addCustomTask(context, subject, topic, duration, taskType)
                 showAddTaskDialog = false
+            }
+        )
+    }
+
+    if (showSleepDialog) {
+        AlertDialog(
+            onDismissRequest = { showSleepDialog = false },
+            containerColor   = CardDark,
+            title = {
+                Text("End study day?", color = White90, fontWeight = FontWeight.Bold)
+            },
+            text = {
+                Text(
+                    "Archives completed tasks for today's streak, carries unfinished custom/repair/retention tasks into your next study day, and syncs across devices.",
+                    color = White60,
+                    fontSize = 14.sp
+                )
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        vm.rolloverDay(context)
+                        showSleepDialog = false
+                    },
+                    colors = ButtonDefaults.buttonColors(containerColor = AccentGreen)
+                ) {
+                    Text("Sleep & Reset", fontWeight = FontWeight.Bold, color = Color.Black)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showSleepDialog = false }) {
+                    Text("Cancel", color = White60)
+                }
             }
         )
     }
@@ -12274,7 +12517,8 @@ private fun HomeHeader(
     // the sync icon, which only shows once Task Sync is enabled) since every install has
     // gap-repair tasks in play regardless of sync setup.
     checkingGapTask: Boolean = false,
-    onCheckGapTask:  () -> Unit = {}
+    onCheckGapTask:  () -> Unit = {},
+    onSleepRollover: () -> Unit = {}
 ) {
     Row(
         modifier              = Modifier.fillMaxWidth(),
@@ -12286,6 +12530,9 @@ private fun HomeHeader(
             Text("$completedCount of $totalCount tasks done", fontSize = 14.sp, color = White60)
         }
         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            IconButton(onClick = onSleepRollover, modifier = Modifier.size(32.dp)) {
+                Icon(Icons.Default.NightsStay, contentDescription = "End study day / sleep", tint = White60, modifier = Modifier.size(18.dp))
+            }
             // BUGFIX (repair tasks not generating every day): manual "check now" for the
             // gap-repair pipeline — see this function's own param doc and
             // GapTaskManager.forceGenerateNow's doc for why the automatic loop can miss a
@@ -12781,6 +13028,21 @@ class HomeViewModel : ViewModel() {
             if (remote != null) PlanStore.saveTodayTasks(remote)
             _state.update { it.copy(syncing = false) }
         }.start()
+    }
+
+    /** Hybrid sleep-day rollover: 1-tap "End Day / Sleep" button in HomeHeader. */
+    fun rolloverDay(context: Context) {
+        viewModelScope.launch {
+            runCatching { com.checkmate.service.SleepRolloverManager.performManualRollover(context, reason = "ui_sleep") }
+            _state.update { it.copy(streakDays = PlanStore.getStreakDays()) }
+        }
+    }
+
+    /** Wake-up AFK fallback check triggered when HomeScreen enters foreground. */
+    fun checkWakeupRollover(context: Context) {
+        viewModelScope.launch {
+            runCatching { com.checkmate.service.SleepRolloverManager.checkWakeupRolloverIfNeeded(context) }
+        }
     }
 
     /**
@@ -34355,13 +34617,119 @@ object PlanStore {
     private val _todayTasks = MutableStateFlow<List<StudyTask>>(emptyList())
     val todayTasks: StateFlow<List<StudyTask>> = _todayTasks.asStateFlow()
 
+    private const val KEY_ACTIVE_DAY = "plan_active_day_key"
+    private const val KEY_ACTIVE_DAY_STARTED_AT = "plan_active_day_started_at"
+
+    @Volatile
+    private var loadedDayKey: String = ""
+
+    data class RolloverResult(
+        val oldDayKey: String,
+        val newDayKey: String,
+        val archivedDoneCount: Int,
+        val carriedPendingCount: Int,
+        val tasks: List<StudyTask>,
+        val updatedAt: Long
+    )
+
     init { reload() }
 
+    /**
+     * Ensures [_todayTasks] reflects [activeDayKey] (sleep-based study day, falling back to
+     * calendar day). Fixes the midnight stale-cache bug where a singleton kept alive across
+     * day boundaries wrote yesterday's DONE tasks into the new day's plan.
+     */
+    @Synchronized
+    fun ensureCurrentDayLoaded() {
+        val key = activeDayKey()
+        if (loadedDayKey != key) {
+            val saved = CheckmatePrefs.getString("plan_$key", null)
+            _todayTasks.value = saved?.let {
+                try { json.decodeFromString(it) } catch (_: Exception) { emptyList() }
+            } ?: emptyList()
+            loadedDayKey = key
+        }
+    }
+
     private fun reload() {
-        val saved = CheckmatePrefs.getString("plan_${todayKey()}", null)
-        _todayTasks.value = saved?.let {
-            try { json.decodeFromString(it) } catch (_: Exception) { emptyList() }
-        } ?: emptyList()
+        loadedDayKey = ""
+        ensureCurrentDayLoaded()
+    }
+
+    fun getActiveDayStartedAt(): Long {
+        activeDayKey()
+        return CheckmatePrefs.getLong(KEY_ACTIVE_DAY_STARTED_AT, 0L)
+    }
+
+    /**
+     * Closes the current study day intact (preserving DONE/SKIPPED for streaks & consistency),
+     * carries forward unfinished custom/repair/retention tasks (never stale auto Q-bank cards),
+     * and opens a fresh active study day key.
+     */
+    @Synchronized
+    fun rolloverDay(reason: String = "manual", carryUnfinished: Boolean = true): RolloverResult {
+        ensureCurrentDayLoaded()
+        val oldKey = activeDayKey()
+        val current = _todayTasks.value
+        val doneCount = current.count { it.state == TaskState.DONE }
+
+        val carried = if (carryUnfinished) {
+            current.filter {
+                it.state != TaskState.DONE && it.state != TaskState.SKIPPED &&
+                    !(!it.isCustom && it.topic.startsWith("Q-bank (test prep):"))
+            }.map { t ->
+                if (t.state == TaskState.ACTIVE || t.state == TaskState.PAUSED) {
+                    t.copy(state = TaskState.PENDING, pausedAt = null)
+                } else t
+            }
+        } else emptyList()
+
+        val newKey = nextStudyDayKey(oldKey)
+        val existingNew = loadDay(newKey)
+        val existingIds = existingNew.map { it.id }.toSet()
+        val merged = existingNew + carried.filterNot { it.id in existingIds }
+
+        val now = System.currentTimeMillis()
+        CheckmatePrefs.putString(KEY_ACTIVE_DAY, newKey)
+        CheckmatePrefs.putLong(KEY_ACTIVE_DAY_STARTED_AT, now)
+        CheckmatePrefs.putString("plan_$newKey", json.encodeToString(merged))
+        CheckmatePrefs.putLong("tasks_updated_at_$newKey", now)
+        loadedDayKey = newKey
+        _todayTasks.value = merged
+        return RolloverResult(
+            oldDayKey = oldKey,
+            newDayKey = newKey,
+            archivedDoneCount = doneCount,
+            carriedPendingCount = carried.size,
+            tasks = merged,
+            updatedAt = now
+        )
+    }
+
+    /**
+     * Adopts a newer study day rolled over on another synced device (e.g. OnePlus -> Tab).
+     * Leaves local archived day untouched and switches active pointer + task list atomically.
+     */
+    @Synchronized
+    fun adoptRemoteDay(remoteDayKey: String, remoteTasks: List<StudyTask>, remoteUpdatedAt: Long) {
+        if (remoteDayKey.isBlank()) return
+        CheckmatePrefs.putString(KEY_ACTIVE_DAY, remoteDayKey)
+        CheckmatePrefs.putLong(KEY_ACTIVE_DAY_STARTED_AT, remoteUpdatedAt)
+        CheckmatePrefs.putString("plan_$remoteDayKey", json.encodeToString(remoteTasks))
+        CheckmatePrefs.putLong("tasks_updated_at_$remoteDayKey", remoteUpdatedAt)
+        loadedDayKey = remoteDayKey
+        _todayTasks.value = remoteTasks
+    }
+
+    private fun nextStudyDayKey(oldKey: String): String {
+        val calKey = calendarTodayKey()
+        val base = oldKey.substringBefore("_s")
+        return if (base != calKey) {
+            calKey
+        } else {
+            val prevIdx = oldKey.substringAfter("_s", "0").toIntOrNull() ?: 0
+            "${calKey}_s${prevIdx + 1}"
+        }
     }
 
     fun saveTodayTasks(tasks: List<StudyTask>) = persist(tasks)
@@ -34375,7 +34743,10 @@ object PlanStore {
      * GuardianNotifier WhatsApp + Telegram reporting automatically — no separate
      * code path needed anywhere downstream.
      */
-    fun addCustomTask(task: StudyTask) = persist(_todayTasks.value + task)
+    fun addCustomTask(task: StudyTask) {
+        ensureCurrentDayLoaded()
+        persist(_todayTasks.value + task)
+    }
 
     /**
      * Upgrade Blueprint Phase 2.4/2.5 (P0a) — appends a single LearningDecisionEngine-
@@ -34391,10 +34762,16 @@ object PlanStore {
      * Caller is expected to have already run this through TaskEscrow + PolicyValidator —
      * PlanStore itself has no opinion on validity, same as addCustomTask/saveTodayTasks.
      */
-    fun createTask(task: StudyTask) = persist(_todayTasks.value + task)
+    fun createTask(task: StudyTask) {
+        ensureCurrentDayLoaded()
+        persist(_todayTasks.value + task)
+    }
 
     /** Removes a single task by id (used to let a student delete a custom task they added by mistake). */
-    fun removeTask(taskId: String) = persist(_todayTasks.value.filterNot { it.id == taskId })
+    fun removeTask(taskId: String) {
+        ensureCurrentDayLoaded()
+        persist(_todayTasks.value.filterNot { it.id == taskId })
+    }
 
     /** Edits the planned duration of a single task — used for custom-task duration editing. */
     fun updateTaskDuration(taskId: String, durationMinutes: Int) = updateTask(taskId) {
@@ -34510,6 +34887,7 @@ object PlanStore {
     }
 
     private fun updateTask(taskId: String, block: (StudyTask) -> StudyTask) {
+        ensureCurrentDayLoaded()
         persist(_todayTasks.value.map { if (it.id == taskId) block(it) else it })
     }
 
@@ -34522,23 +34900,29 @@ object PlanStore {
      * this module stays local-storage-only, same as before.
      */
     private fun persist(tasks: List<StudyTask>) {
-        val key = todayKey()
+        val key = activeDayKey()
         CheckmatePrefs.putString("plan_$key", json.encodeToString(tasks))
         CheckmatePrefs.putLong("tasks_updated_at_$key", System.currentTimeMillis())
+        loadedDayKey = key
         _todayTasks.value = tasks
     }
 
     /** Epoch ms today's plan was last locally modified — used by TaskSyncManager to decide push vs. pull. */
-    fun getLastUpdatedAt(): Long = CheckmatePrefs.getLong("tasks_updated_at_${todayKey()}", 0L)
+    fun getLastUpdatedAt(): Long = CheckmatePrefs.getLong("tasks_updated_at_${activeDayKey()}", 0L)
 
-    /** Public day key (e.g. "2026_224") — exposed so TaskSyncManager's payloads use the exact same
-     *  day boundary PlanStore itself uses, instead of re-deriving it and risking drift. */
-    fun currentDayKey(): String = todayKey()
+    /** Public active study-day key (e.g. "2027_2" or "2027_2_s1" after a same-day sleep rollover). */
+    fun currentDayKey(): String = activeDayKey()
 
-    suspend fun getTodayTasksSnapshot(): List<StudyTask> = _todayTasks.value
+    suspend fun getTodayTasksSnapshot(): List<StudyTask> {
+        ensureCurrentDayLoaded()
+        return _todayTasks.value
+    }
 
     // Synchronous version for BroadcastReceiver context (no coroutine scope available)
-    fun getTodayTasksSnapshot_Sync(): List<StudyTask> = _todayTasks.value
+    fun getTodayTasksSnapshot_Sync(): List<StudyTask> {
+        ensureCurrentDayLoaded()
+        return _todayTasks.value
+    }
 
     fun getTodayCompletionPercent(): Int {
         val t = _todayTasks.value
@@ -34607,54 +34991,21 @@ object PlanStore {
      * write finishes leaves the guard unclaimed and the next tick retries safely instead of
      * silently giving up.
      */
+    /**
+     * Superseded by hybrid sleep-day rollover ([rolloverDay] via MCP/UI + wake-up AFK fallback).
+     * Keeping this method ensures callers remain source-compatible while refreshing any
+     * stale in-memory day cache without creating 9 PM phantom carry-forward duplicates.
+     */
     fun cleanupCompletedIfDue(): CarryForwardPush? {
-        val cal = Calendar.getInstance()
-        if (cal.get(Calendar.HOUR_OF_DAY) < EOD_CLEAR_HOUR) return null
-
-        val key = todayKey()
-        if (CheckmatePrefs.getString(KEY_LAST_EOD_CLEANUP_DAY, "") == key) return null
-
-        val current = _todayTasks.value
-        val unresolved = current.filter {
-            it.state != TaskState.DONE && it.state != TaskState.SKIPPED &&
-                // Ephemeral auto-generated daily Q-bank cards are regenerated fresh with
-                // live Testmate sessions by QbankDailyTaskManager each day; carrying yesterday's
-                // unsubmitted cards forward only stacks dead duplicates across days.
-                !(!it.isCustom && it.topic.startsWith("Q-bank (test prep):"))
-        }
-        // Deliberately NOT persisted back to plan_<key> — see the BUGFIX note above. Today's
-        // own record needs to keep its DONE/SKIPPED entries intact for getDayStatus/
-        // getStreakDays to read correctly once this day becomes "yesterday".
-
-        if (unresolved.isEmpty()) {
-            CheckmatePrefs.putString(KEY_LAST_EOD_CLEANUP_DAY, key)
-            return null
-        }
-
-        val tomorrowCal = (cal.clone() as Calendar).apply { add(Calendar.DAY_OF_YEAR, 1) }
-        val tomorrowKey = keyForDay(tomorrowCal)
-        val existingTomorrow = loadDay(tomorrowKey)
-        val existingIds = existingTomorrow.map { it.id }.toSet()
-        val carried = unresolved.filterNot { it.id in existingIds }
-        if (carried.isEmpty()) {
-            CheckmatePrefs.putString(KEY_LAST_EOD_CLEANUP_DAY, key)
-            return null
-        }
-
-        val merged = existingTomorrow + carried
-        val stamp = System.currentTimeMillis()
-        CheckmatePrefs.putString("plan_$tomorrowKey", json.encodeToString(merged))
-        CheckmatePrefs.putLong("tasks_updated_at_$tomorrowKey", stamp)
-        CheckmatePrefs.putString(KEY_LAST_EOD_CLEANUP_DAY, key)
-        return CarryForwardPush(tomorrowKey, merged, stamp)
+        ensureCurrentDayLoaded()
+        return null
     }
 
     fun getStreakDays(): Int {
         var streak = 0
         val cal = Calendar.getInstance()
         for (i in 0..30) {
-            val saved = CheckmatePrefs.getString("plan_${keyForDay(cal)}", null) ?: break
-            val tasks = try { json.decodeFromString<List<StudyTask>>(saved) } catch (_: Exception) { break }
+            val tasks = loadCalendarDayTasks(cal)
             if (tasks.isEmpty() || tasks.none { it.state == TaskState.DONE }) break
             streak++
             cal.add(Calendar.DAY_OF_YEAR, -1)
@@ -34680,7 +35031,7 @@ object PlanStore {
                 cal.get(Calendar.DAY_OF_YEAR) > today.get(Calendar.DAY_OF_YEAR))
         if (isFuture) return DayStudyStatus.FUTURE
 
-        val tasks = loadDay(keyForDay(cal))
+        val tasks = loadCalendarDayTasks(cal)
         if (tasks.isEmpty()) return DayStudyStatus.MISSED // no tasks in plan == no study
         val done = tasks.count { it.state == TaskState.DONE }
         return when {
@@ -34744,7 +35095,7 @@ object PlanStore {
         val days = listOf("Mon","Tue","Wed","Thu","Fri","Sat","Sun")
         val result = mutableListOf<Pair<String, Int>>()
         repeat(7) { i ->
-            val tasks = loadDay(keyForDay(cal))
+            val tasks = loadCalendarDayTasks(cal)
             val pct = if (tasks.isEmpty()) 0 else tasks.count { it.state == TaskState.DONE } * 100 / tasks.size
             result.add(0, Pair(days[6 - i], pct))
             cal.add(Calendar.DAY_OF_YEAR, -1)
@@ -34794,7 +35145,33 @@ object PlanStore {
         return try { json.decodeFromString(s) } catch (_: Exception) { emptyList() }
     }
 
-    private fun todayKey() = keyForDay(Calendar.getInstance())
+    /** Loads all sleep-day slices stored under one calendar day (base key + any _s1.._s5 rollovers). */
+    private fun loadCalendarDayTasks(cal: Calendar): List<StudyTask> {
+        val base = keyForDay(cal)
+        val all = mutableListOf<StudyTask>()
+        all += loadDay(base)
+        for (i in 1..5) {
+            val slice = loadDay("${base}_s$i")
+            if (slice.isEmpty()) break
+            all += slice
+        }
+        return all
+    }
+
+    private fun calendarTodayKey(): String = keyForDay(Calendar.getInstance())
+
+    private fun activeDayKey(): String {
+        val stored = CheckmatePrefs.getString(KEY_ACTIVE_DAY, null)?.trim()
+        if (!stored.isNullOrBlank()) return stored
+        val initial = calendarTodayKey()
+        CheckmatePrefs.putString(KEY_ACTIVE_DAY, initial)
+        if (CheckmatePrefs.getLong(KEY_ACTIVE_DAY_STARTED_AT, 0L) <= 0L) {
+            CheckmatePrefs.putLong(KEY_ACTIVE_DAY_STARTED_AT, System.currentTimeMillis())
+        }
+        return initial
+    }
+
+    private fun todayKey() = activeDayKey()
 
     /**
      * Gap-task escalation pass: was `private`, now exposed alongside [loadDay] — same
